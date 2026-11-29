@@ -8,6 +8,17 @@ import {
 import { createEvent, validateEventTimes } from "@/lib/calendar-write";
 import { createAppleEvent, getAppleCredentials } from "@/lib/apple";
 import {
+  CALENDARS_READWRITE_SCOPE,
+  getMicrosoftClientForUser,
+  hasScope as hasMicrosoftScope,
+  microsoftFailureResponse,
+  isMicrosoftAuthFailure,
+} from "@/lib/microsoft";
+import { createOutlookEvent } from "@/lib/outlook";
+import { GraphError } from "@/lib/graph";
+import { getProfile } from "@/lib/profile";
+import type { EventSource } from "@/lib/events";
+import {
   describeRecurrence,
   parseRecurrence,
   type Recurrence,
@@ -46,7 +57,7 @@ export async function POST(request: NextRequest) {
   let description: string | undefined;
   let attendees: string[] = [];
   let calendarId: string;
-  let source: "google" | "apple";
+  let source: EventSource;
   let recurrence: Recurrence | null = null;
 
   try {
@@ -73,7 +84,11 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    if (body.source !== "google" && body.source !== "apple") {
+    if (
+      body.source !== "google" &&
+      body.source !== "apple" &&
+      body.source !== "microsoft"
+    ) {
       return NextResponse.json(
         { error: "Unknown calendar type." },
         { status: 400 }
@@ -191,6 +206,89 @@ export async function POST(request: NextRequest) {
               : "Couldn't add that to iCloud.",
           code: "create_failed",
         },
+        { status: 503 }
+      );
+    }
+  }
+
+  // --- Microsoft --------------------------------------------------------
+  // Guests are allowed here, as on Google, because the user named them in
+  // the form — Outlook sends the invitations the moment it's created,
+  // which is exactly what Google does with sendUpdates "all".
+  if (source === "microsoft") {
+    try {
+      const client = await getMicrosoftClientForUser(userId);
+      if (!client) {
+        return NextResponse.json(
+          { error: "Microsoft not connected", code: "not_connected" },
+          { status: 400 }
+        );
+      }
+      if (!hasMicrosoftScope(client.scope, CALENDARS_READWRITE_SCOPE)) {
+        return NextResponse.json(
+          {
+            error: "Nexus needs permission to add events to your Outlook calendar.",
+            code: "scope_missing",
+          },
+          { status: 403 }
+        );
+      }
+
+      // All-day and repeating events are anchored in the user's own zone;
+      // see toGraphDateTime.
+      const timeZone = await getProfile(userId)
+        .then((p) => p?.timezone ?? null)
+        .catch(() => null);
+
+      const event = await createOutlookEvent(client, {
+        calendarId,
+        summary,
+        start,
+        end,
+        allDay,
+        location,
+        description,
+        attendees,
+        recurrence: recurrence ?? undefined,
+        timeZone,
+      });
+
+      const repeats = recurrence
+        ? ` — ${describeRecurrence(recurrence).toLowerCase()}`
+        : "";
+      const action = await logAction(userId, {
+        kind: "event_create",
+        summary: attendees.length
+          ? `Added "${event.summary}" to Outlook${repeats} and invited ${
+              attendees.length
+            } guest${attendees.length === 1 ? "" : "s"}`
+          : `Added "${event.summary}" to your Outlook calendar${repeats}`,
+        target: {
+          eventId: event.id,
+          calendarId: event.calendarId,
+          source: "microsoft",
+        },
+        undo: "delete_event",
+      });
+
+      return NextResponse.json({ event, actionId: action?.id ?? null });
+    } catch (err) {
+      console.error("Outlook event create failed", errorMessage(err));
+      if (isMicrosoftAuthFailure(err)) {
+        const { body, status } = microsoftFailureResponse(err, "Couldn't add that to Outlook.");
+        return NextResponse.json(body, { status });
+      }
+      if (err instanceof GraphError && err.status === 403) {
+        return NextResponse.json(
+          {
+            error: "Outlook won't let this account add events to that calendar.",
+            code: "forbidden",
+          },
+          { status: 403 }
+        );
+      }
+      return NextResponse.json(
+        { error: "Couldn't add that to Outlook.", code: "create_failed" },
         { status: 503 }
       );
     }

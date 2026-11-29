@@ -756,9 +756,13 @@ function ConnectPrompt() {
 export default function ChatSection({
   variant = "full",
   onExitFocus,
+  exitLabel,
 }: {
   variant?: "full" | "compact";
   onExitFocus?: () => void;
+  // When set, the exit button shows at every width with this label
+  // (Home uses it to open the full Assistant page).
+  exitLabel?: string;
 } = {}) {
   const chat = useChat();
   const {
@@ -890,9 +894,9 @@ export default function ChatSection({
           <button
             type="button"
             onClick={onExitFocus}
-            className="nx-btn-quiet nx-btn-sm shrink-0 lg:hidden"
+            className={`nx-btn-quiet nx-btn-sm shrink-0 ${exitLabel ? "" : "lg:hidden"}`}
           >
-            Home
+            {exitLabel ?? "Home"}
           </button>
         )}
       </section>

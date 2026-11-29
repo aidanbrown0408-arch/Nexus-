@@ -102,6 +102,7 @@ export async function POST(request: NextRequest) {
     }
 
     const { body, note } = await draftReply(
+      userId,
       thread,
       selfEmail,
       instruction,

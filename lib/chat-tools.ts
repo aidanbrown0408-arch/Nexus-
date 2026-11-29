@@ -29,6 +29,16 @@ import {
   type AppleCredentials,
 } from "./apple";
 import {
+  createOutlookEvent,
+  listWritableOutlookCalendars,
+} from "./outlook";
+import {
+  CALENDARS_READWRITE_SCOPE,
+  getMicrosoftClientForUser,
+  hasScope as hasMicrosoftScope,
+  type MicrosoftClient,
+} from "./microsoft";
+import {
   describeRecurrence,
   parseRecurrence,
   type Recurrence,
@@ -154,7 +164,7 @@ export const CHAT_TOOLS = [
   {
     name: "create_event",
     description:
-      "Add an event to the user's Google or iCloud calendar. Never " +
+      "Add an event to the user's Google, Outlook or iCloud calendar. Never " +
       "invites anyone — there is no way to pass guests to this tool, so " +
       "use it freely for personal appointments, classes, blocked time, " +
       "reminders, anything with nobody else on it. If the user wants " +
@@ -290,7 +300,10 @@ function knownIds(requested: unknown, known: Set<string>): string[] {
 // calendar is just as likely to be the iCloud one. No match, or no name
 // given at all, falls back to the user's primary Google calendar — the
 // same default the dashboard form refuses to guess, but a chat tool
-// with no calendar picker in front of it has to land somewhere.
+// with no calendar picker in front of it has to land somewhere. After
+// Google comes the default Outlook calendar, then iCloud, so adding
+// Microsoft changes nothing for anyone whose Google calendar was
+// already the fallback.
 async function pickCalendar(
   userId: string,
   client: OAuth2Client,
@@ -298,9 +311,21 @@ async function pickCalendar(
 ): Promise<
   | { source: "google"; id: string; name: string }
   | { source: "apple"; id: string; name: string; credentials: AppleCredentials }
+  | { source: "microsoft"; id: string; name: string; microsoft: MicrosoftClient }
   | null
 > {
   const googleCalendars = await listWritableCalendars(client).catch(() => []);
+
+  let microsoft: MicrosoftClient | null = null;
+  try {
+    microsoft = await getMicrosoftClientForUser(userId);
+  } catch {
+    // Microsoft simply isn't in play for this pick.
+  }
+  const outlookCalendars =
+    microsoft && hasMicrosoftScope(microsoft.scope, CALENDARS_READWRITE_SCOPE)
+      ? await listWritableOutlookCalendars(microsoft).catch(() => [])
+      : [];
 
   let appleCredentials: AppleCredentials | null = null;
   try {
@@ -316,6 +341,10 @@ async function pickCalendar(
     const needle = wanted.toLowerCase();
     const google = googleCalendars.find((c) => c.name.toLowerCase() === needle);
     if (google) return { source: "google", id: google.id, name: google.name };
+    const outlook = outlookCalendars.find((c) => c.name.toLowerCase() === needle);
+    if (outlook && microsoft) {
+      return { source: "microsoft", id: outlook.id, name: outlook.name, microsoft };
+    }
     const apple = appleCalendars.find((c) => c.name.toLowerCase() === needle);
     if (apple && appleCredentials) {
       return {
@@ -329,6 +358,11 @@ async function pickCalendar(
 
   const primary = googleCalendars.find((c) => c.primary) ?? googleCalendars[0];
   if (primary) return { source: "google", id: primary.id, name: primary.name };
+
+  const outlookDefault = outlookCalendars.find((c) => c.primary) ?? outlookCalendars[0];
+  if (outlookDefault && microsoft) {
+    return { source: "microsoft", id: outlookDefault.id, name: outlookDefault.name, microsoft };
+  }
 
   const fallbackApple = appleCalendars[0];
   if (fallbackApple && appleCredentials) {
@@ -403,7 +437,7 @@ export async function runChatTool(
 
       const instruction =
         typeof input.instruction === "string" ? input.instruction : undefined;
-      const { body } = await draftReply(thread, selfEmail, instruction, profile);
+      const { body } = await draftReply(userId, thread, selfEmail, instruction, profile);
       const to = replyRecipient(thread, selfEmail);
       const draft = await createReplyDraft(client, thread, to, body);
 
@@ -517,7 +551,7 @@ export async function runChatTool(
         return {
           result:
             "No writable calendar found — the user needs to connect " +
-            "Google or iCloud Calendar first.",
+            "Google, Microsoft or iCloud Calendar first.",
         };
       }
 
@@ -549,6 +583,35 @@ export async function runChatTool(
             eventId: event.id,
             calendarId: event.calendarId,
             source: "google",
+          },
+          undo: "delete_event",
+        });
+        return {
+          result: `Added "${event.summary}" to ${target.name}${repeatsSuffix}.`,
+          action,
+        };
+      }
+
+      if (target.source === "microsoft") {
+        // No attendees, same as every other path this tool has — so
+        // nothing here can send an invitation.
+        const event = await createOutlookEvent(target.microsoft, {
+          calendarId: target.id,
+          summary,
+          start,
+          end,
+          allDay,
+          location,
+          recurrence: recurrence ?? undefined,
+          timeZone: profile?.timezone ?? null,
+        });
+        const action = await logAction(userId, {
+          kind: "event_create",
+          summary: `Added "${event.summary}" to ${target.name} (Outlook)${repeatsSuffix}`,
+          target: {
+            eventId: event.id,
+            calendarId: event.calendarId,
+            source: "microsoft",
           },
           undo: "delete_event",
         });

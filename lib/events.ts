@@ -1,9 +1,9 @@
-// The one event shape the rest of the app knows about. Google Calendar
-// and iCloud (CalDAV) both normalize into this, so the Calendar box, the
+// The one event shape the rest of the app knows about. Google Calendar,
+// iCloud (CalDAV) and Outlook (Microsoft Graph) all normalize into this, so the Calendar box, the
 // Brief, and Chat never have to care which service an event came from —
 // they read a single sorted list.
 
-export type EventSource = "google" | "apple";
+export type EventSource = "google" | "apple" | "microsoft";
 
 export type EventSummary = {
   id: string;
@@ -63,6 +63,14 @@ export type EventSummary = {
   // refetch and stay distinct between two instances of a weekly meeting.
   // See eventKey below for why it isn't just `id`.
   key: string;
+  // True when changing or deleting this event will email its guests and
+  // nothing Nexus does can stop that. Outlook only: Graph sends a
+  // cancellation whenever the organizer deletes a meeting and an update
+  // whenever they change one, with no equivalent of Google's
+  // `sendUpdates: "none"`. The confirm dialogs read this to say so up
+  // front instead of offering a "don't notify" choice that would be a
+  // lie. Absent (false) for Google and Apple.
+  guestsAlwaysNotified?: boolean;
 };
 
 // Prep items are stored against this, so it has to hold still. Three
@@ -97,6 +105,17 @@ export function eventKey(event: {
 // than by each service, so there's one implementation of it and both
 // sources can't drift apart.
 export type RawEvent = Omit<EventSummary, "key">;
+
+// Title + start + end, for the cross-service fallback below.
+function signature(event: RawEvent): string {
+  return `${event.summary.trim().toLowerCase()}|${instant(event.start)}|${instant(event.end)}`;
+}
+
+function sharesAttendee(a: RawEvent, b: RawEvent): boolean {
+  if (!a.attendees.length || !b.attendees.length) return false;
+  const theirs = new Set(b.attendees.map((x) => x.trim().toLowerCase()));
+  return a.attendees.some((x) => theirs.has(x.trim().toLowerCase()));
+}
 
 function dedupeKeys(event: RawEvent): string[] {
   const keys: string[] = [];
@@ -158,6 +177,18 @@ function instant(iso: string): number {
 //
 // So richer still wins — but never at the cost of writable. A copy that
 // can be changed displaces one that can't.
+//
+// One more rule, for the same meeting on two *different* services. The
+// UID is the right key when it survives the trip, but Outlook doesn't
+// always keep the UID of an invite that came from Google (and the reverse
+// isn't guaranteed either), so a meeting someone was invited to on both
+// accounts showed twice. Title + start + end alone is the heuristic the
+// comment in dedupeKeys warns against — two genuinely different "Lunch"
+// events at noon on two calendars — so the fallback asks for one more
+// thing: at least one guest in common. A real meeting invited to both
+// accounts carries its guest list on both copies; two private lunches
+// don't. And it only ever compares across services, never within one,
+// so nothing that merged or didn't merge before changes.
 export function mergeEvents(
   lists: RawEvent[][],
   limit: number
@@ -167,10 +198,13 @@ export function mergeEvents(
   // dropped.
   const seen = new Map<string, number>();
   const merged: EventSummary[] = [];
+  // signature → indices in `merged`, for the cross-service fallback.
+  const bySignature = new Map<string, number[]>();
 
   for (const list of lists) {
     for (const event of list) {
       const keys = dedupeKeys(event);
+      const sig = signature(event);
 
       let index: number | undefined;
       for (const k of keys) {
@@ -181,7 +215,20 @@ export function mergeEvents(
         }
       }
 
+      if (index === undefined) {
+        index = (bySignature.get(sig) ?? []).find((i) => {
+          const other = merged[i];
+          return other.source !== event.source && sharesAttendee(event, other);
+        });
+      }
+
       if (index !== undefined) {
+        // A cross-service match arrives with keys the kept copy doesn't
+        // have (that's why it needed the fallback). Point them here too,
+        // so a third copy carrying the same UID lands on this event.
+        keys.forEach((k) => {
+          if (!seen.has(k)) seen.set(k, index as number);
+        });
         const kept = merged[index];
         if (!kept.canWrite && event.canWrite) {
           // The identity stays the one already assigned. Prep
@@ -195,6 +242,7 @@ export function mergeEvents(
 
       merged.push({ ...event, key: eventKey(event) });
       keys.forEach((k) => seen.set(k, merged.length - 1));
+      bySignature.set(sig, [...(bySignature.get(sig) ?? []), merged.length - 1]);
     }
   }
 

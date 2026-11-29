@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 // The propose → approve → execute loop, at its smallest.
 //
@@ -27,17 +27,24 @@ type State =
 export default function DraftReply({
   messageId,
   onDrafted,
+  autoStart = false,
 }: {
   messageId: string;
   onDrafted?: () => void;
+  // Start drafting as soon as this appears — for a "Reply" button that
+  // has already said what it's going to do, so a second click to
+  // "Draft reply" would only be in the way. "Tell it what to say" is
+  // still there after a Discard.
+  autoStart?: boolean;
 }) {
-  const [state, setState] = useState<State>({ kind: "idle" });
+  const [state, setState] = useState<State>(
+    autoStart ? { kind: "drafting" } : { kind: "idle" }
+  );
   const [instruction, setInstruction] = useState("");
   const [showInstruction, setShowInstruction] = useState(false);
   const [discarding, setDiscarding] = useState(false);
 
-  async function generate() {
-    setState({ kind: "drafting" });
+  async function request(instruction: string) {
     try {
       const res = await fetch("/api/gmail/draft", {
         method: "POST",
@@ -73,6 +80,23 @@ export default function DraftReply({
       });
     }
   }
+
+  async function generate() {
+    setState({ kind: "drafting" });
+    await request(instruction);
+  }
+
+  // Every draft lands in the user's Gmail, so it must be asked for
+  // exactly once. React runs effects twice in development; the ref
+  // survives that, the second run sees it set, and only one draft is made.
+  const started = useRef(false);
+  useEffect(() => {
+    if (!autoStart || started.current) return;
+    started.current = true;
+    void request("");
+    // Mount-only on purpose: autoStart means "once, when shown".
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function discard(actionId: string | null) {
     if (!actionId) {

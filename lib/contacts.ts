@@ -1,4 +1,4 @@
-import { google } from "googleapis";
+import { google } from "./google-apis";
 import type { OAuth2Client } from "google-auth-library";
 
 // Looking people up so guests can be picked rather than typed.

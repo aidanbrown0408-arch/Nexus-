@@ -1,5 +1,18 @@
-import { google } from "googleapis";
+import { google } from "./google-apis";
 import type { OAuth2Client } from "google-auth-library";
+import { cached, cacheKeys, invalidate, mapSettledLimited } from "./ttl-cache";
+
+// Gmail allows plenty of parallel reads, but not unlimited: forty gets
+// fired at once trips its per-user concurrency limit and some come back
+// 429, which used to cost the panel messages at random. Ten at a time
+// finishes in about the same wall-clock time without the failures.
+const GET_CONCURRENCY = 10;
+
+// How long one inbox read is reused. The inbox card, the assistant and
+// the brief all read the same twenty-odd messages on a dashboard load.
+// Kept short so mail that just arrived shows up on the next refresh;
+// Nexus's own archives and labels clear it straight away (logAction).
+const INBOX_CACHE_MS = 15_000;
 
 export type EmailSummary = {
   id: string;
@@ -77,7 +90,25 @@ function extractPlainText(payload: GmailPart | undefined | null): string {
 // take the first hundred characters of one. `metadata` carries the
 // headers plus Gmail's own `snippet`, which is already clean prose and
 // already about the right length. Same list, a fraction of the bytes.
-export async function fetchRecentMessages(
+export function fetchRecentMessages(
+  client: OAuth2Client,
+  limit: number,
+  // Pass the user id to share this read with other requests made in the
+  // same few seconds. Without it the read always goes to Gmail.
+  userId?: string,
+  // Skip any reused copy and read Gmail now — for the inbox card, where
+  // the user is looking straight at it. The result is still stored, so
+  // the assistant's next question reuses it.
+  options: { fresh?: boolean } = {}
+): Promise<EmailSummary[]> {
+  if (!userId) return loadRecentMessages(client, limit);
+  if (options.fresh) invalidate(`${cacheKeys.gmail(userId)}recent:${limit}`);
+  return cached(`${cacheKeys.gmail(userId)}recent:${limit}`, INBOX_CACHE_MS, () =>
+    loadRecentMessages(client, limit)
+  );
+}
+
+async function loadRecentMessages(
   client: OAuth2Client,
   limit: number
 ): Promise<EmailSummary[]> {
@@ -94,15 +125,13 @@ export async function fetchRecentMessages(
   // allSettled, not all: Gmail rate-limits per-user, and one 429 among
   // twenty parallel gets used to reject the whole batch and empty the
   // panel. Nineteen messages is a better answer than none.
-  const settled = await Promise.allSettled(
-    ids.map((id) =>
-      gmail.users.messages.get({
-        userId: "me",
-        id,
-        format: "metadata",
-        metadataHeaders: ["From", "Subject", "Date"],
-      })
-    )
+  const settled = await mapSettledLimited(ids, GET_CONCURRENCY, (id) =>
+    gmail.users.messages.get({
+      userId: "me",
+      id,
+      format: "metadata",
+      metadataHeaders: ["From", "Subject", "Date"],
+    })
   );
 
   const failed = settled.filter((r) => r.status === "rejected").length;
@@ -307,7 +336,7 @@ function encodeBase64Url(input: string): string {
 // RFC 5322 requires non-ASCII header values be encoded. Subjects carry
 // names and em dashes often enough that skipping this mangles them.
 function encodeHeaderValue(value: string): string {
-  // eslint-disable-next-line no-control-regex
+   
   if (/^[\x00-\x7F]*$/.test(value)) return value;
   return `=?UTF-8?B?${Buffer.from(value, "utf-8").toString("base64")}?=`;
 }
@@ -539,15 +568,25 @@ export async function fetchInboxMessages(
   const ids = (list.data.messages ?? []).map((m) => m.id!).filter(Boolean);
   if (!ids.length) return [];
 
-  const details = await Promise.all(
-    ids.map((id) =>
-      gmail.users.messages.get({
-        userId: "me",
-        id,
-        format: "metadata",
-        metadataHeaders: ["From", "Subject", "Date", "List-Unsubscribe"],
-      })
-    )
+  // Same as the inbox list: bounded, and one failed read drops one
+  // message rather than the whole triage pass.
+  const settled = await mapSettledLimited(ids, GET_CONCURRENCY, (id) =>
+    gmail.users.messages.get({
+      userId: "me",
+      id,
+      format: "metadata",
+      metadataHeaders: ["From", "Subject", "Date", "List-Unsubscribe"],
+    })
+  );
+  const failed = settled.filter((r) => r.status === "rejected").length;
+  if (failed === ids.length) {
+    throw (settled[0] as PromiseRejectedResult).reason;
+  }
+  if (failed) {
+    console.error(`Gmail triage: ${failed} of ${ids.length} message reads failed`);
+  }
+  const details = settled.flatMap((r) =>
+    r.status === "fulfilled" ? [r.value] : []
   );
 
   return details.map((res) => {

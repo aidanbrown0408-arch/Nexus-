@@ -9,6 +9,7 @@ import { gatherEvents } from "@/lib/calendar-sources";
 import { listPrepItems, type PrepItem } from "@/lib/prep";
 import type { EventSummary } from "@/lib/events";
 import { getAnthropicClient, CHAT_MODEL } from "@/lib/anthropic";
+import { trackUsage } from "@/lib/usage";
 import { CHAT_TOOLS, runChatTool } from "@/lib/chat-tools";
 import type { ActionRecord } from "@/lib/actions";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -208,6 +209,22 @@ export async function POST(req: NextRequest) {
   // matters today?" generically while the brief directly above it names
   // the user's people — two answers from the same data, and the thinner
   // one looks like the app forgot who it was talking to.
+  //
+  // Started together with the Google client and memory recall rather
+  // than one after another — none of the three depends on the others,
+  // and in sequence they were three Supabase round-trips before the
+  // first byte went to Gmail.
+  const lastUserMessage =
+    [...history].reverse().find((m) => m.role === "user")?.content ?? "";
+  const rememberedWork = recallFacts(userId, lastUserMessage).catch((err) => {
+    console.error("Chat: memory unavailable", errorMessage(err));
+    return [] as Awaited<ReturnType<typeof recallFacts>>;
+  });
+  const clientWork = getAuthorizedClientForUser(userId);
+  // Handled below; this only stops an early return from leaving it
+  // as an unhandled rejection.
+  clientWork.catch(() => {});
+
   let profile: UserProfileRow | null = null;
   try {
     profile = await getProfile(userId);
@@ -233,7 +250,7 @@ export async function POST(req: NextRequest) {
   let client: Awaited<ReturnType<typeof getAuthorizedClientForUser>> = null;
 
   try {
-    client = await getAuthorizedClientForUser(userId);
+    client = await clientWork;
     if (!client) {
       return NextResponse.json(
         { error: "Google not connected", code: "not_connected" },
@@ -246,8 +263,12 @@ export async function POST(req: NextRequest) {
     // degrades the answer rather than failing the request. gatherEvents
     // merges Google and Apple, so questions about the week cover both.
     const [messagesResult, eventsResult] = await Promise.allSettled([
-      fetchRecentMessages(client, MESSAGE_LIMIT),
-      gatherEvents(userId, CALENDAR_DAYS),
+      fetchRecentMessages(client, MESSAGE_LIMIT, userId),
+      // The profile is already in hand; passing its zone saves
+      // gatherEvents reading it a second time.
+      gatherEvents(userId, CALENDAR_DAYS, undefined, {
+        timeZone: profile?.timezone ?? null,
+      }),
     ]);
 
     if (messagesResult.status === "rejected") throw messagesResult.reason;
@@ -335,9 +356,7 @@ export async function POST(req: NextRequest) {
     // Chat reads memory but never writes it. Extraction lives in the
     // brief, which sees the whole day once; a chat turn sees a slice and
     // would learn the same fact from three different angles, three times.
-    const lastUserMessage =
-      [...history].reverse().find((m) => m.role === "user")?.content ?? "";
-    const remembered = await recallFacts(userId, lastUserMessage);
+    const remembered = await rememberedWork;
 
     const systemPrompt = [
       SYSTEM_PROMPT +
@@ -378,6 +397,13 @@ export async function POST(req: NextRequest) {
 
     const performed: ActionRecord[] = [];
     let content = "";
+    // One id for every model call this message makes, so usage counts
+    // messages rather than passes.
+    const usageTag = {
+      userId,
+      feature: "chat" as const,
+      requestId: crypto.randomUUID(),
+    };
 
     for (let pass = 0; pass <= MAX_TOOL_PASSES; pass += 1) {
       // On the final pass tool use is switched off, which forces an
@@ -405,6 +431,7 @@ export async function POST(req: NextRequest) {
         ...(lastPass ? { tool_choice: { type: "none" as const } } : {}),
         messages: conversation,
       });
+      trackUsage(usageTag, CHAT_MODEL, response.usage);
 
       const text = response.content
         .filter((block) => block.type === "text")

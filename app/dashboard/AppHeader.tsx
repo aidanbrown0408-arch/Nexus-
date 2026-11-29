@@ -20,6 +20,9 @@ const ICONS: Record<View | "activity" | "memory" | "settings", React.JSX.Element
   board: (
     <path d="M4 5h6v14H4zM14 5h6v6h-6zM14 15h6v4h-6z" />
   ),
+  assistant: (
+    <path d="M5 5h14v10H9l-4 4z" />
+  ),
   brief: (
     <>
       <circle cx="12" cy="12" r="4" />
@@ -242,20 +245,24 @@ export function AppSidebar({ account }: { account: React.ReactNode }) {
           collapsed ? "justify-center px-2" : "justify-between pl-5 pr-3"
         }`}
       >
-        <Link href="/dashboard" aria-label="Nexus home" className="rounded-lg">
-          <Logo size={30} withWordmark={!collapsed} />
-        </Link>
+        {/* The toggle stays in the same top corner whether the sidebar is
+            open or closed, so it's always where you left it. Collapsed,
+            Home is the first item in the nav, so the logo steps aside. */}
         {!collapsed && (
-          <button
-            type="button"
-            onClick={toggle}
-            title="Collapse sidebar"
-            aria-label="Collapse sidebar"
-            className="grid h-8 w-8 place-items-center rounded-lg text-ink-ghost transition-colors hover:bg-surface-muted hover:text-ink"
-          >
-            <SidebarGlyph />
-          </button>
+          <Link href="/dashboard" aria-label="Nexus home" className="rounded-lg">
+            <Logo size={30} withWordmark />
+          </Link>
         )}
+        <button
+          type="button"
+          onClick={toggle}
+          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-expanded={!collapsed}
+          className="grid h-9 w-9 place-items-center rounded-lg text-ink-ghost transition-colors hover:bg-surface-muted hover:text-ink"
+        >
+          <SidebarGlyph flip={collapsed} />
+        </button>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-4">
@@ -266,18 +273,7 @@ export function AppSidebar({ account }: { account: React.ReactNode }) {
 
       <div className="shrink-0 border-t border-line/70 p-3">
         {collapsed ? (
-          <div className="flex flex-col items-center gap-3">
-            <button
-              type="button"
-              onClick={toggle}
-              title="Expand sidebar"
-              aria-label="Expand sidebar"
-              className="grid h-9 w-9 place-items-center rounded-lg text-ink-ghost transition-colors hover:bg-surface-muted hover:text-ink"
-            >
-              <SidebarGlyph flip />
-            </button>
-            {account}
-          </div>
+          <div className="flex flex-col items-center">{account}</div>
         ) : (
           <div className="flex items-center gap-3 rounded-xl px-2 py-1.5">
             {account}

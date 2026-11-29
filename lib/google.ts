@@ -1,7 +1,8 @@
-import { google } from "googleapis";
+import { google } from "./google-apis";
 import type { OAuth2Client } from "google-auth-library";
 import { getSupabaseAdmin, type GoogleTokenRow } from "./supabase";
 import { isEncryptionConfigured, isSealed, openSecret, sealSecret } from "./crypto";
+import { cached, cacheKeys, invalidate } from "./ttl-cache";
 
 // The httpOnly cookie that carries the OAuth `state` nonce between the
 // connect redirect and the callback. See app/api/google/connect/route.ts
@@ -182,6 +183,7 @@ export function googleFailureResponse(
 // token is preferred because it outlives the access token. Never throws —
 // a grant Google already considers dead is the outcome we wanted anyway.
 export async function revokeGoogleAccess(userId: string): Promise<void> {
+  forgetGoogleClient(userId);
   try {
     const { data } = await getSupabaseAdmin()
       .from("google_tokens")
@@ -212,12 +214,51 @@ export function getOAuthClient(): OAuth2Client {
   return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
 }
 
+// How long an authorized client is reused within one server instance.
+// Opening the dashboard fires four or five routes at once, and each used
+// to read the token row from Supabase and check it with Google on its
+// own. Reused only while the access token has comfortably longer than
+// this left, so a cached client never hands out a token about to lapse
+// (googleapis would refresh it anyway, but not persist the result).
+const CLIENT_CACHE_MAX_MS = 10 * 60 * 1000;
+const CLIENT_EXPIRY_MARGIN_MS = 5 * 60 * 1000;
+
+/**
+ * An OAuth2 client for this user, shared across concurrent requests and
+ * reused for a few minutes. See loadAuthorizedClient for what it does on
+ * a miss.
+ */
+export function getAuthorizedClientForUser(
+  userId: string
+): Promise<OAuth2Client | null> {
+  return cached(
+    cacheKeys.googleClient(userId),
+    (client) => {
+      // "Not connected" isn't cached: a connect on another instance
+      // should show up on the very next load.
+      if (!client) return 0;
+      const expiry = client.credentials.expiry_date;
+      if (!expiry) return 0;
+      return Math.min(
+        CLIENT_CACHE_MAX_MS,
+        expiry - Date.now() - CLIENT_EXPIRY_MARGIN_MS
+      );
+    },
+    () => loadAuthorizedClient(userId)
+  );
+}
+
+/** Drop the cached client — on connect, disconnect and account deletion. */
+export function forgetGoogleClient(userId: string): void {
+  invalidate(cacheKeys.googleClient(userId));
+}
+
 // Load the user's stored tokens and return an OAuth2 client already
 // pointed at them. We force a refresh up front (rather than relying on
 // the client's 'tokens' event) and await the Supabase write ourselves,
 // so the persist finishes inside this request instead of racing a
 // serverless function freeze after the response is sent.
-export async function getAuthorizedClientForUser(
+async function loadAuthorizedClient(
   userId: string
 ): Promise<OAuth2Client | null> {
   const supabase = getSupabaseAdmin();

@@ -68,7 +68,7 @@ export async function GET() {
     // Labels ride along so the "also label these" dropdown is populated
     // by the time the user has read the list, rather than after.
     const [result, labels] = await Promise.all([
-      proposeArchive(messages, profile),
+      proposeArchive(userId, messages, profile),
       listLabels(client).catch(() => []),
     ]);
 

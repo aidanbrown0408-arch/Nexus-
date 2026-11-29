@@ -1,14 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { dropSnapshot, readSnapshot, writeSnapshot } from "@/lib/client-snapshot";
 import { briefToSpeech } from "@/lib/brief-speech";
 import { useSpeaker } from "./useSpeech";
+import { BriefItemActions, ReplyAction } from "./BriefActions";
 
 type Priority = {
   title: string;
   reason: string;
   source: "email" | "calendar" | "both";
   sourceId?: string;
+  // Present only when the server verified sourceId (lib/brief-links.ts);
+  // it's what decides which buttons the item gets.
+  sourceKind?: "email" | "event";
 };
 
 // No editorial line here on purpose — see the comment on NewsHighlight in
@@ -22,10 +27,27 @@ type NewsHighlight = {
   category: "financial" | "industry" | "us" | "world";
 };
 
+type WaitingItem = { who: string; about: string; since: string; sourceId: string };
+type MoneyItem = {
+  what: string;
+  direction: "in" | "out" | "issue";
+  amount?: string;
+  sourceId: string;
+};
+type PromiseItem = {
+  what: string;
+  due?: string;
+  sourceId: string;
+  sourceKind?: "email" | "event";
+};
+
 type Brief = {
   greeting: string;
   headline: string;
   priorities: Priority[];
+  waitingOnYou?: WaitingItem[];
+  moneyMoves?: MoneyItem[];
+  promises?: PromiseItem[];
   scheduleNote: string;
   calendarUnavailable?: boolean;
   mailUnavailable?: boolean;
@@ -116,6 +138,8 @@ function snapshotAge(fetchedAt: string): string | null {
   })}`;
 }
 
+const BRIEF_SNAPSHOT = "brief";
+
 type Status =
   | { kind: "loading" }
   | { kind: "disconnected" }
@@ -155,7 +179,14 @@ export default function BriefSection({
   variant?: "bar" | "page";
 } = {}) {
   const page = variant === "page";
-  const [status, setStatus] = useState<Status>({ kind: "loading" });
+  // Coming back to a page that showed the brief a moment ago starts from
+  // that brief rather than a spinner; the fetch below still runs.
+  const [snapshot] = useState(() =>
+    readSnapshot<{ brief: Brief; generatedAt: string | null }>(BRIEF_SNAPSHOT)
+  );
+  const [status, setStatus] = useState<Status>(() =>
+    snapshot ? { kind: "ready", brief: snapshot.brief } : { kind: "loading" }
+  );
   const [refreshing, setRefreshing] = useState(false);
   // Collapsed by default: the canvas gives the brief one quiet bar under
   // the assistant, and only opens it when asked, so the orb keeps the
@@ -164,7 +195,17 @@ export default function BriefSection({
   useEffect(() => {
     onOpenChange?.(open);
   }, [open, onOpenChange]);
-  const [generatedAt, setGeneratedAt] = useState<string | null>(null);
+  const [generatedAt, setGeneratedAt] = useState<string | null>(
+    () => snapshot?.generatedAt ?? null
+  );
+
+  useEffect(() => {
+    if (status.kind === "ready") {
+      writeSnapshot(BRIEF_SNAPSHOT, { brief: status.brief, generatedAt });
+    } else if (status.kind !== "loading" && status.kind !== "error") {
+      dropSnapshot(BRIEF_SNAPSHOT);
+    }
+  }, [status, generatedAt]);
 
   // Listening to the brief rather than reading it.
   //
@@ -197,7 +238,7 @@ export default function BriefSection({
   // a model call on a new one". The first is what a page load does; the
   // second only ever happens because the user asked.
   const [rewriteError, setRewriteError] = useState<string | null>(null);
-  const hasBriefRef = useRef(false);
+  const hasBriefRef = useRef(Boolean(snapshot));
 
   const fetchBrief = useCallback(async (regenerate = false) => {
     setRefreshing(true);
@@ -438,12 +479,15 @@ export default function BriefSection({
                         <p className="mt-0.5 text-sm leading-relaxed text-neutral-600">
                           {priority.reason}
                         </p>
+                        <BriefItemActions item={priority} />
                       </div>
                     </div>
                   </li>
                 ))}
               </ul>
             )}
+
+            <FounderSections brief={status.brief} />
 
             {status.brief.scheduleNote && (
               <p className="mt-4 border-t border-line-soft pt-3 text-xs text-neutral-500">
@@ -566,6 +610,100 @@ export default function BriefSection({
       </>
       )}
     </section>
+  );
+}
+
+// How long someone has been waiting, in the words a person would use.
+function waitedFor(since: string): string {
+  const t = new Date(since).getTime();
+  if (Number.isNaN(t)) return "";
+  const hours = Math.floor((Date.now() - t) / 3_600_000);
+  if (hours < 1) return "just now";
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return days === 1 ? "1 day" : `${days} days`;
+}
+
+const MONEY_STYLE: Record<MoneyItem["direction"], { label: string; cls: string }> = {
+  in: { label: "In", cls: "bg-emerald-50 text-emerald-700" },
+  out: { label: "Owed", cls: "bg-neutral-100 text-neutral-700" },
+  issue: { label: "Issue", cls: "bg-amber-50 text-amber-800" },
+};
+
+// The three founder lists: who is waiting on you, money moving through
+// the inbox, and what you said you'd do. Each renders only when it has
+// something in it — an empty heading is noise.
+function FounderSections({ brief }: { brief: Brief }) {
+  const waiting = brief.waitingOnYou ?? [];
+  const money = brief.moneyMoves ?? [];
+  const promises = brief.promises ?? [];
+  if (!waiting.length && !money.length && !promises.length) return null;
+
+  return (
+    <div className="mt-5 grid gap-4 sm:grid-cols-3">
+      {waiting.length > 0 && (
+        <div className="rounded-xl border border-line-soft p-3">
+          <p className="nx-label">Waiting on you</p>
+          <ul className="mt-2 space-y-2.5">
+            {waiting.map((item) => (
+              <li key={item.sourceId}>
+                <div className="flex items-baseline justify-between gap-2">
+                  <p className="truncate text-sm font-medium text-neutral-900">
+                    {item.who}
+                  </p>
+                  {item.since && (
+                    <span className="shrink-0 text-xs text-neutral-400">
+                      {waitedFor(item.since)}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[13px] leading-snug text-neutral-600">{item.about}</p>
+                <ReplyAction messageId={item.sourceId} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {money.length > 0 && (
+        <div className="rounded-xl border border-line-soft p-3">
+          <p className="nx-label">Money moving</p>
+          <ul className="mt-2 space-y-2.5">
+            {money.map((item) => (
+              <li key={item.sourceId} className="flex items-start gap-2">
+                <span
+                  className={`mt-0.5 shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${MONEY_STYLE[item.direction].cls}`}
+                >
+                  {MONEY_STYLE[item.direction].label}
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[13px] leading-snug text-neutral-800">{item.what}</p>
+                  {item.amount && (
+                    <p className="text-sm font-semibold tabular-nums text-neutral-900">
+                      {item.amount}
+                    </p>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {promises.length > 0 && (
+        <div className="rounded-xl border border-line-soft p-3">
+          <p className="nx-label">You said you&apos;d</p>
+          <ul className="mt-2 space-y-2.5">
+            {promises.map((item, i) => (
+              <li key={`${item.sourceId}-${i}`}>
+                <p className="text-[13px] leading-snug text-neutral-800">{item.what}</p>
+                {item.due && <p className="text-xs text-neutral-400">Due {item.due}</p>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 

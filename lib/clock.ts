@@ -161,6 +161,46 @@ function zoneOffsetMs(date: Date, timeZone: string): number {
 }
 
 /**
+ * The instant a wall-clock time ("2026-12-01T09:30:00") names in a zone.
+ *
+ * Same two-pass correction as zonedDayStart, for the same reason: the
+ * offset at the naive guess can differ from the offset at the answer on
+ * a DST changeover day. Used to read Outlook times that come back in a
+ * named zone rather than UTC. Returns an invalid Date for unusable input.
+ */
+export function zonedWallClockToInstant(wall: string, timeZone: string): Date {
+  const trimmed = wall.trim().replace(/(\.\d{3})\d*$/, "$1");
+  const naive = Date.parse(`${trimmed}Z`);
+  if (Number.isNaN(naive) || !isValidTimezone(timeZone)) return new Date(NaN);
+
+  let instant = naive - zoneOffsetMs(new Date(naive), timeZone);
+  instant = naive - zoneOffsetMs(new Date(instant), timeZone);
+  return new Date(instant);
+}
+
+/**
+ * The wall-clock time an instant shows in a zone, as
+ * "YYYY-MM-DDTHH:MM:SS" with no offset — the shape Microsoft Graph wants
+ * alongside a separate timeZone name.
+ */
+export function instantToZonedWallClock(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? "00";
+  const hour = String(Number(get("hour")) % 24).padStart(2, "0");
+  return `${get("year")}-${get("month")}-${get("day")}T${hour}:${get("minute")}:${get("second")}`;
+}
+
+/**
  * The instant at which a given calendar day began in a given zone.
  *
  * `day` is a YYYY-MM-DD key, the kind dayKey() produces. The naive read

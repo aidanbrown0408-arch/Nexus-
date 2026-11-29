@@ -153,11 +153,13 @@ export function rejectDangerousCriteria(
 }
 
 export async function parseFilterDescription(
+  userId: string,
   description: string
 ): Promise<ParsedFilter> {
   const trimmed = description.trim().slice(0, MAX_DESCRIPTION_LENGTH);
 
   const output = await generateStructured({
+    usage: { userId, feature: "filter" },
     model: FILTER_MODEL,
     max_tokens: 4096,
     system: SYSTEM_PROMPT,

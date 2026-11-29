@@ -63,11 +63,16 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       events: result.events,
-      sources: { google: result.google, apple: result.apple },
+      sources: {
+        google: result.google,
+        apple: result.apple,
+        microsoft: result.microsoft,
+      },
       // Separate from `sources` because it isn't a failure — the
       // connection works, it just can't write. See googleCanWrite in
       // lib/calendar-sources.ts.
       googleCanWrite: result.googleCanWrite,
+      microsoftCanWrite: result.microsoftCanWrite,
       // Echoed back so the card's copy describes the window it actually
       // got, not the one it asked for.
       days,

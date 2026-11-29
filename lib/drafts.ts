@@ -121,6 +121,7 @@ function renderThread(
 // the caller's job, so a model failure can't leave a half-written draft
 // sitting in someone's account.
 export async function draftReply(
+  userId: string,
   thread: EmailThread,
   selfEmail: string | null,
   instruction?: string,
@@ -130,6 +131,7 @@ export async function draftReply(
   const timeZone = resolveTimezone(profile?.timezone);
 
   const output = await generateStructured({
+    usage: { userId, feature: "draft" },
     model: DRAFT_MODEL,
     // Covers thinking as well as the reply itself on Sonnet 5.5.
     max_tokens: 8192,

@@ -5,6 +5,8 @@ import { decryptSecret, encryptSecret } from "./crypto";
 import { toICalRRule, type Recurrence } from "./recurrence";
 import type { RawEvent } from "./events";
 import { calendarWindow } from "./calendar-window";
+import { createHash } from "node:crypto";
+import { cached, invalidate } from "./ttl-cache";
 
 // Apple Calendar, via CalDAV.
 //
@@ -129,15 +131,68 @@ async function connect(credentials: AppleCredentials): Promise<DAVClient> {
     });
   } catch (err) {
     // tsdav surfaces a 401 from the initial PROPFIND as a generic
-    // error. Anything that fails this early is a credential problem in
-    // practice — a wrong Apple ID, a typo'd password, or one the user
-    // has since revoked on Apple's site.
-    throw new AppleAuthError(
-      err instanceof Error && /401|unauthor/i.test(err.message)
-        ? "Apple rejected that Apple ID and app-specific password"
-        : "Couldn't sign in to iCloud with those credentials"
-    );
+    // error. Only that means the credentials are bad. Everything else —
+    // iCloud slow or briefly down, a dropped connection, a timeout — used
+    // to be reported the same way, which told the user to re-enter a
+    // perfectly good app-specific password every time iCloud hiccuped.
+    // Those now stay ordinary errors: the calendar shows "couldn't
+    // reach iCloud" and the next load retries on its own.
+    const message = err instanceof Error ? err.message : String(err);
+    if (/401|403|unauthor|forbidden|invalid credentials/i.test(message)) {
+      throw new AppleAuthError(
+        "Apple rejected that Apple ID and app-specific password"
+      );
+    }
+    throw err;
   }
+}
+
+// --- connection reuse ---------------------------------------------------
+//
+// createDAVClient isn't a cheap constructor: it runs iCloud's service
+// discovery (a well-known redirect, then a principal lookup, then the
+// calendar-home lookup) before returning — three or four sequential
+// round-trips to a server that is often slow. fetchCalendars is one more.
+// None of that changes between page loads, so both are reused per set of
+// credentials. Keyed on a hash of the password too, so new credentials
+// never pick up a client logged in with the old ones.
+const DAV_CLIENT_CACHE_MS = 15 * 60 * 1000;
+const DAV_CALENDARS_CACHE_MS = 5 * 60 * 1000;
+
+function connectionKey(credentials: AppleCredentials): string {
+  const digest = createHash("sha256")
+    .update(credentials.appPassword)
+    .digest("hex")
+    .slice(0, 16);
+  return `apple-dav:${credentials.appleId}:${digest}:`;
+}
+
+function connectReused(credentials: AppleCredentials): Promise<DAVClient> {
+  return cached(`${connectionKey(credentials)}client`, DAV_CLIENT_CACHE_MS, () =>
+    connect(credentials)
+  );
+}
+
+function calendarsReused(
+  credentials: AppleCredentials,
+  client: DAVClient
+): Promise<DAVCalendar[]> {
+  return cached(
+    `${connectionKey(credentials)}calendars`,
+    DAV_CALENDARS_CACHE_MS,
+    () => client.fetchCalendars()
+  );
+}
+
+// Called when iCloud rejects a reused connection, so the next attempt
+// logs in from scratch and reports bad credentials properly.
+function forgetConnection(credentials: AppleCredentials): void {
+  invalidate(connectionKey(credentials));
+}
+
+function isAuthRejection(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /401|403|unauthor|forbidden|invalid credentials/i.test(message);
 }
 
 // Try the credentials and report what we found, so the connect route can
@@ -174,10 +229,19 @@ function calendarName(calendar: DAVCalendar): string | null {
 // thing.
 async function findCalendar(
   client: DAVClient,
-  calendarUrl: string
+  calendarUrl: string,
+  credentials: AppleCredentials
 ): Promise<DAVCalendar> {
-  const calendars = await client.fetchCalendars();
-  const calendar = calendars.find((c) => c.url === calendarUrl);
+  let calendar = (await calendarsReused(credentials, client)).find(
+    (c) => c.url === calendarUrl
+  );
+  if (!calendar) {
+    // Possibly created since the list was cached: look once more, fresh.
+    invalidate(`${connectionKey(credentials)}calendars`);
+    calendar = (await calendarsReused(credentials, client)).find(
+      (c) => c.url === calendarUrl
+    );
+  }
   if (!calendar) {
     throw new Error("That iCloud calendar is no longer there");
   }
@@ -206,8 +270,8 @@ export type WritableAppleCalendar = {
 export async function listWritableAppleCalendars(
   credentials: AppleCredentials
 ): Promise<WritableAppleCalendar[]> {
-  const client = await connect(credentials);
-  const calendars = eventCalendars(await client.fetchCalendars());
+  const client = await connectReused(credentials);
+  const calendars = eventCalendars(await calendarsReused(credentials, client));
 
   return calendars
     .filter((c) => {
@@ -338,8 +402,8 @@ export async function createAppleEvent(
   credentials: AppleCredentials,
   event: NewAppleEvent
 ): Promise<CreatedAppleEvent> {
-  const client = await connect(credentials);
-  const calendar = await findCalendar(client, event.calendarUrl);
+  const client = await connectReused(credentials);
+  const calendar = await findCalendar(client, event.calendarUrl, credentials);
 
   const uid = `nexus-${crypto.randomUUID()}`;
   // Same RRULE the Google path sends, built by the same function. One
@@ -405,8 +469,8 @@ export async function updateAppleEvent(
   objectUrl: string,
   patch: AppleEventPatch
 ): Promise<void> {
-  const client = await connect(credentials);
-  const calendar = await findCalendar(client, calendarUrl);
+  const client = await connectReused(credentials);
+  const calendar = await findCalendar(client, calendarUrl, credentials);
 
   const [object] = await client.fetchCalendarObjects({
     calendar,
@@ -486,7 +550,7 @@ export async function deleteAppleEvent(
   credentials: AppleCredentials,
   objectUrl: string
 ): Promise<void> {
-  const client = await connect(credentials);
+  const client = await connectReused(credentials);
   const response = await client.deleteCalendarObject({
     calendarObject: { url: objectUrl, etag: "" },
   });
@@ -520,8 +584,8 @@ export async function snapshotAppleEvent(
   calendarUrl: string,
   objectUrl: string
 ): Promise<AppleEventSnapshot | null> {
-  const client = await connect(credentials);
-  const calendar = await findCalendar(client, calendarUrl);
+  const client = await connectReused(credentials);
+  const calendar = await findCalendar(client, calendarUrl, credentials);
 
   const [object] = await client.fetchCalendarObjects({
     calendar,
@@ -568,8 +632,8 @@ export async function fetchAppleEvents(
   // Google side — see lib/calendar-window.ts.
   const { start: windowStart, end: windowEnd } = calendarWindow(days, timeZone);
 
-  const client = await connect(credentials);
-  const calendars = eventCalendars(await client.fetchCalendars());
+  const client = await connectReused(credentials);
+  const calendars = eventCalendars(await calendarsReused(credentials, client));
 
   const results = await Promise.allSettled(
     calendars.map(async (calendar) => {
@@ -605,6 +669,23 @@ export async function fetchAppleEvents(
       });
     })
   );
+
+  // Every calendar failing means the connection itself is the problem,
+  // most likely a password revoked since the client was cached. Forget
+  // it, and surface the failure rather than an empty-but-"ok" calendar.
+  const rejected = results.filter(
+    (r): r is PromiseRejectedResult => r.status === "rejected"
+  );
+  if (calendars.length && rejected.length === calendars.length) {
+    forgetConnection(credentials);
+    const reason = rejected[0].reason;
+    if (isAuthRejection(reason)) {
+      throw new AppleAuthError(
+        "Apple rejected that Apple ID and app-specific password"
+      );
+    }
+    throw reason;
+  }
 
   const events = results.flatMap((result, i) => {
     if (result.status === "fulfilled") return result.value;

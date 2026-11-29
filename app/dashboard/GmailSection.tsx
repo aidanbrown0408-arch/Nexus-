@@ -3,6 +3,7 @@
 import { PanelIcon, PanelIconButton } from "./PanelActions";
 import HousekeepingDrawer from "./HousekeepingDrawer";
 import { useCallback, useEffect, useState } from "react";
+import { dropSnapshot, readSnapshot, writeSnapshot } from "@/lib/client-snapshot";
 import { useSearchParams, useRouter } from "next/navigation";
 import DraftReply from "./DraftReply";
 import EmailBody from "./EmailBody";
@@ -18,6 +19,8 @@ type EmailSummary = {
   date: string;
   unread: boolean;
 };
+
+const INBOX_SNAPSHOT = "inbox";
 
 type Status =
   | { kind: "loading" }
@@ -87,8 +90,19 @@ export default function GmailSection({
   focused?: boolean;
   onToggleFocus?: () => void;
 } = {}) {
-  const [status, setStatus] = useState<Status>({ kind: "loading" });
-  const [messages, setMessages] = useState<EmailSummary[]>([]);
+  // Returning to the inbox shows the list it had a moment ago while the
+  // fresh one loads, instead of an empty card.
+  const [snapshot] = useState(() => readSnapshot<EmailSummary[]>(INBOX_SNAPSHOT));
+  const [status, setStatus] = useState<Status>(() =>
+    snapshot ? { kind: "connected" } : { kind: "loading" }
+  );
+  const [messages, setMessages] = useState<EmailSummary[]>(() => snapshot ?? []);
+  // Mirrors the list as it changes, archives included, so a return
+  // never flashes a message that was already dealt with.
+  useEffect(() => {
+    if (status.kind === "connected") writeSnapshot(INBOX_SNAPSHOT, messages);
+    else if (status.kind !== "loading" && status.kind !== "error") dropSnapshot(INBOX_SNAPSHOT);
+  }, [status, messages]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [messagesError, setMessagesError] = useState<string | null>(null);
   // Which row is expanded into the reading pane. One at a time — a full
@@ -133,41 +147,32 @@ export default function GmailSection({
       setMessages(body.messages ?? []);
       setStatus({ kind: "connected" });
     } catch (err) {
-      setMessagesError(
-        err instanceof Error ? err.message : "Failed to load emails"
+      const message =
+        err instanceof Error ? err.message : "Failed to load emails";
+      setMessagesError(message);
+      // On the first load there's no connected state yet to show the
+      // error inside, so fall through to the card's own error state.
+      setStatus((current) =>
+        current.kind === "loading" ? { kind: "error", message } : current
       );
     } finally {
       setLoadingMessages(false);
     }
   }, []);
 
-  // On mount, check whether Google is connected and load messages if so.
+  // On mount, load the inbox straight away. This used to ask
+  // /api/google/status first and only then fetch messages — two round
+  // trips in series before a single email appeared. The messages route
+  // already answers `not_connected` and `reauth_required` itself, and
+  // fetchMessages turns those into the right state, so the status
+  // check added nothing but a wait.
+  //
+  // Scheduled rather than called inline so the first render commits
+  // before loading state flips, and so a Strict Mode remount cancels the
+  // first request instead of sending two.
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch("/api/google/status", { cache: "no-store" });
-        if (!res.ok) throw new Error("status check failed");
-        const body = (await res.json()) as { connected: boolean };
-        if (cancelled) return;
-        if (body.connected) {
-          setStatus({ kind: "connected" });
-          fetchMessages();
-        } else {
-          setStatus({ kind: "disconnected" });
-        }
-      } catch {
-        if (!cancelled) {
-          setStatus({
-            kind: "error",
-            message: "Couldn't check Gmail connection.",
-          });
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    const timer = window.setTimeout(fetchMessages, 0);
+    return () => window.clearTimeout(timer);
   }, [fetchMessages]);
 
   // Turn the ?google=... hint from the OAuth callback into a banner, then

@@ -1,4 +1,4 @@
-import { google } from "googleapis";
+import { google } from "./google-apis";
 import type { OAuth2Client } from "google-auth-library";
 import type { RawEvent } from "./events";
 import { resolveTimezone, zonedParts } from "./clock";

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { invalidateUserData } from "@/lib/ttl-cache";
 import { auth } from "@clerk/nextjs/server";
 import { deleteAppleCredentials } from "@/lib/apple";
 import { errorMessage } from "@/lib/supabase";
@@ -14,6 +15,7 @@ export async function POST() {
 
   try {
     await deleteAppleCredentials(userId);
+    invalidateUserData(userId);
     // Deleting our copy doesn't invalidate the password on Apple's side —
     // the UI tells the user to revoke it at appleid.apple.com if they
     // want it gone for good.

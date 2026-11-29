@@ -74,7 +74,7 @@ export async function POST(request: NextRequest) {
     let concern: string | null = null;
 
     if (!criteria && description) {
-      const parsed = await parseFilterDescription(description);
+      const parsed = await parseFilterDescription(userId, description);
       criteria = parsed.criteria;
       label = parsed.label;
       concern = parsed.concern;

@@ -66,7 +66,7 @@ export async function POST(request: NextRequest) {
     try {
       const client = await getAuthorizedClientForUser(userId);
       if (client) {
-        const messages = await fetchRecentMessages(client, MESSAGE_LIMIT);
+        const messages = await fetchRecentMessages(client, MESSAGE_LIMIT, userId);
         relatedEmails = findRelatedEmails(event, messages);
       }
     } catch (err) {

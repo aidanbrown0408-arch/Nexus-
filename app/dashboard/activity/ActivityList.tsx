@@ -89,6 +89,11 @@ export default function ActivityList() {
   // and two invitations.
   const [undoing, setUndoing] = useState<Set<string>>(new Set());
   const [failed, setFailed] = useState<Record<string, string>>({});
+  // Undos that will email other people (restoring an Outlook meeting
+  // re-invites its guests) wait here for a second, explicit click.
+  const [confirming, setConfirming] = useState<Record<string, string>>({});
+  // What a recreated event didn't get back, as the server put it.
+  const [notes, setNotes] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     try {
@@ -111,8 +116,13 @@ export default function ActivityList() {
     load();
   }, [load]);
 
-  async function undo(id: string) {
+  async function undo(id: string, acknowledgeNotify = false) {
     if (undoing.has(id)) return;
+    setConfirming((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
     setUndoing((current) => new Set(current).add(id));
     setFailed((current) => {
       const next = { ...current };
@@ -121,8 +131,24 @@ export default function ActivityList() {
     });
 
     try {
-      const res = await fetch(`/api/actions/${id}/undo`, { method: "POST" });
+      const res = await fetch(`/api/actions/${id}/undo`, {
+        method: "POST",
+        ...(acknowledgeNotify
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ acknowledgeNotify: true }),
+            }
+          : {}),
+      });
       const body = await res.json().catch(() => ({}));
+
+      if (res.status === 409 && body?.code === "guests_will_be_notified") {
+        setConfirming((current) => ({
+          ...current,
+          [id]: body.error ?? "This will email the guests. Restore anyway?",
+        }));
+        return;
+      }
 
       // An undo that fails silently is worse than no undo button at all —
       // the user walks away believing the change was reversed.
@@ -150,6 +176,10 @@ export default function ActivityList() {
           );
         }
         return;
+      }
+
+      if (typeof body?.note === "string" && body.note) {
+        setNotes((current) => ({ ...current, [id]: body.note }));
       }
 
       setStatus((current) =>
@@ -252,12 +282,45 @@ export default function ActivityList() {
                         {undone && " · undone"}
                         {action.unreversible && " · can't be undone"}
                       </p>
-                      {action.recreated && (
+                      {action.recreated && notes[action.id] && (
+                        <p className="mt-1 text-xs text-amber-700">
+                          Put back. {notes[action.id]}
+                        </p>
+                      )}
+                      {action.recreated && !notes[action.id] && (
                         <p className="mt-1 text-xs text-amber-700">
                           Put back as a new event — guests were invited
                           again, and anything attached to the original
                           didn&apos;t come with it.
                         </p>
+                      )}
+                      {confirming[action.id] && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          <p className="text-xs text-amber-700">
+                            {confirming[action.id]}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => undo(action.id, true)}
+                            disabled={undoing.has(action.id)}
+                            className="shrink-0 rounded-lg border border-line px-3 py-1 text-xs font-medium text-neutral-700 transition-colors hover:bg-surface-soft disabled:opacity-60"
+                          >
+                            Restore and email them
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirming((current) => {
+                                const next = { ...current };
+                                delete next[action.id];
+                                return next;
+                              })
+                            }
+                            className="text-xs text-neutral-400 transition-colors hover:text-neutral-700"
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       )}
                       {failed[action.id] && (
                         <p className="mt-1 text-xs text-amber-700">

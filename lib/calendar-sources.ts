@@ -13,25 +13,42 @@ import {
   fetchAppleEvents,
   getAppleCredentials,
 } from "./apple";
+import {
+  CALENDARS_READWRITE_SCOPE,
+  getMicrosoftClientForUser,
+  hasScope as hasMicrosoftScope,
+  isMicrosoftAuthFailure,
+} from "./microsoft";
+import { fetchOutlookEvents, MICROSOFT_MAX_EVENTS } from "./outlook";
+import { GraphError } from "./graph";
 import { mergeEvents, type EventSummary, type RawEvent } from "./events";
 import { errorMessage } from "./supabase";
 import { getProfile } from "./profile";
+import { cached, cacheKeys } from "./ttl-cache";
+
+// How long one fetch of a calendar is reused. The board, the reminders
+// picker, the brief and the assistant all ask for the same week within
+// a second or two of each other; this turns four Google + iCloud
+// round-trips into one. Short, because a change made in Google Calendar
+// itself should show up on the next refresh — Nexus's own writes clear
+// it immediately (see logAction).
+const CALENDAR_CACHE_MS = 30_000;
 
 // One place that knows how many calendar services exist. Routes ask for
 // "the user's events" and get a single merged list back, plus a per-source
 // status so the UI can say *which* half is missing when one is.
 //
-// Both sources are optional and independent: Google can be connected and
-// Apple not, either can fail on its own, and neither failing should take
-// the other's events down with it.
+// Every source is optional and independent: any combination of Google,
+// Apple and Microsoft can be connected, each can fail on its own, and
+// none failing should take the others' events down with it.
 
 export type SourceStatus =
   | "ok"
   // No credentials stored for this service at all.
   | "not_connected"
-  // Google only: connected, but the token predates the Calendar scope.
+  // Google or Microsoft: connected, but the grant lacks the Calendar scope.
   | "scope_missing"
-  // Google only: the grant itself is dead — revoked, or expired the way
+  // Google or Microsoft: the grant itself is dead — revoked, or expired the way
   // a Testing-mode consent screen expires refresh tokens after a week.
   // Not "error": retrying never fixes it, reconnecting always does.
   | "auth_expired"
@@ -43,12 +60,16 @@ export type GatheredEvents = {
   events: EventSummary[];
   google: SourceStatus;
   apple: SourceStatus;
+  microsoft: SourceStatus;
   // Whether Google granted the *write* scope, not just the read one.
   // They're separate consents on the same screen, so an account can list
   // events perfectly and refuse every edit and delete. The card needs to
   // know up front: finding out by clicking Delete and getting a 403 is
   // how this reads as a broken button rather than a missing permission.
   googleCanWrite: boolean;
+  // Same question for Microsoft: Calendars.ReadWrite granted, as opposed
+  // to a tenant that only allowed the read half.
+  microsoftCanWrite: boolean;
   // True when there were more events in the window than the limit
   // allowed. A truncated list looks exactly like a complete one, and a
   // calendar app that quietly hides your last three weeks is worse than
@@ -102,6 +123,27 @@ async function gatherGoogle(
   }
 }
 
+const APPLE_TIMEOUT_MS = 12_000;
+// Graph is usually quick, but one slow tenant shouldn't hold the card
+// and the brief hostage any more than iCloud is allowed to.
+const MICROSOFT_TIMEOUT_MS = 12_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function gatherApple(
   userId: string,
   days: number,
@@ -111,8 +153,17 @@ async function gatherApple(
     const credentials = await getAppleCredentials(userId);
     if (!credentials) return { events: [], status: "not_connected" };
 
+    // iCloud's CalDAV server can stall for tens of seconds. Without a
+    // ceiling, one slow iCloud call held up the whole calendar card and
+    // the brief along with it — Google's events sat ready and unshown.
+    // Past the ceiling, Apple is reported as unreachable for this load
+    // and everything else renders.
     return {
-      events: await fetchAppleEvents(credentials, days, timeZone),
+      events: await withTimeout(
+        fetchAppleEvents(credentials, days, timeZone),
+        APPLE_TIMEOUT_MS,
+        "iCloud Calendar timed out"
+      ),
       status: "ok",
     };
   } catch (err: unknown) {
@@ -124,6 +175,43 @@ async function gatherApple(
     }
     console.error("Apple Calendar fetch failed", errorMessage(err));
     return { events: [], status: "error" };
+  }
+}
+
+async function gatherMicrosoft(
+  userId: string,
+  days: number,
+  timeZone: string | null
+): Promise<{ events: RawEvent[]; status: SourceStatus; canWrite: boolean }> {
+  try {
+    const client = await getMicrosoftClientForUser(userId);
+    if (!client) return { events: [], status: "not_connected", canWrite: false };
+
+    const canWrite = hasMicrosoftScope(client.scope, CALENDARS_READWRITE_SCOPE);
+    if (!canWrite && !hasMicrosoftScope(client.scope, "Calendars.Read")) {
+      return { events: [], status: "scope_missing", canWrite: false };
+    }
+
+    return {
+      events: await withTimeout(
+        fetchOutlookEvents(client, days, timeZone),
+        MICROSOFT_TIMEOUT_MS,
+        "Outlook Calendar timed out"
+      ),
+      status: "ok",
+      canWrite,
+    };
+  } catch (err: unknown) {
+    if (isMicrosoftAuthFailure(err)) {
+      return { events: [], status: "auth_expired", canWrite: false };
+    }
+    // A 403 from Graph on a calendar read is a permission the tenant
+    // didn't grant, not a dead token.
+    if (err instanceof GraphError && err.status === 403) {
+      return { events: [], status: "scope_missing", canWrite: false };
+    }
+    console.error("Outlook Calendar fetch failed", errorMessage(err));
+    return { events: [], status: "error", canWrite: false };
   }
 }
 
@@ -158,16 +246,31 @@ export async function gatherEvents(
 
   // Sequential would mean waiting on a slow CalDAV round-trip before
   // Google even starts. Neither call depends on the other.
-  const [google, apple] = await Promise.all([
-    gatherGoogle(userId, days, timeZone),
-    gatherApple(userId, days, timeZone),
+  // Only a good answer is kept: a failure or a missing connection is
+  // asked again next time, so reconnecting shows up straight away.
+  const keep = (result: { status: SourceStatus }) =>
+    result.status === "ok" ? CALENDAR_CACHE_MS : 0;
+  const zoneKey = timeZone ?? "";
+  const [google, apple, microsoft] = await Promise.all([
+    cached(`${cacheKeys.calendar(userId)}google:${days}:${zoneKey}`, keep, () =>
+      gatherGoogle(userId, days, timeZone)
+    ),
+    cached(`${cacheKeys.calendar(userId)}apple:${days}:${zoneKey}`, keep, () =>
+      gatherApple(userId, days, timeZone)
+    ),
+    cached(`${cacheKeys.calendar(userId)}microsoft:${days}:${zoneKey}`, keep, () =>
+      gatherMicrosoft(userId, days, timeZone)
+    ),
   ]);
 
   // Merged without a cap first, so the count is known before anything is
   // discarded. Merging straight to `limit` would make a truncated list
   // indistinguishable from a complete one.
+  // Google, then Outlook, then iCloud: richest record first. An Outlook
+  // copy carries guests and a Teams link that the iCloud copy of the
+  // same meeting usually doesn't.
   const mergedAll = mergeEvents(
-    [google.events, apple.events],
+    [google.events, microsoft.events, apple.events],
     Number.MAX_SAFE_INTEGER
   );
 
@@ -182,7 +285,8 @@ export async function gatherEvents(
   // and the card asserts a complete list with 150 events silently gone.
   const clippedUpstream =
     google.events.length >= GOOGLE_MAX_EVENTS ||
-    apple.events.length >= APPLE_MAX_EVENTS;
+    apple.events.length >= APPLE_MAX_EVENTS ||
+    microsoft.events.length >= MICROSOFT_MAX_EVENTS;
 
   return {
     // Google first on purpose: where the same meeting exists on both
@@ -191,7 +295,9 @@ export async function gatherEvents(
     events: merged.slice(0, limit),
     google: google.status,
     apple: apple.status,
+    microsoft: microsoft.status,
     googleCanWrite: google.canWrite,
+    microsoftCanWrite: microsoft.canWrite,
     truncated: merged.length > limit || clippedUpstream,
   };
 }
@@ -200,5 +306,9 @@ export async function gatherEvents(
 // case where a route should answer with an error rather than an empty
 // list, because there's an action for the user to take.
 export function noCalendarConnected(result: GatheredEvents): boolean {
-  return result.google === "not_connected" && result.apple === "not_connected";
+  return (
+    result.google === "not_connected" &&
+    result.apple === "not_connected" &&
+    result.microsoft === "not_connected"
+  );
 }

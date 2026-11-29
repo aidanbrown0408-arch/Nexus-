@@ -26,7 +26,9 @@ export async function GET() {
       );
     }
 
-    const messages = await fetchRecentMessages(client, MESSAGE_LIMIT);
+    const messages = await fetchRecentMessages(client, MESSAGE_LIMIT, userId, {
+      fresh: true,
+    });
 
     return NextResponse.json({ messages });
   } catch (err: unknown) {
