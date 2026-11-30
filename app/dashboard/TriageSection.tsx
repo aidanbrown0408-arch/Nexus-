@@ -291,6 +291,11 @@ export default function TriageSection() {
                             {p.from}
                           </span>
                           <span className="shrink-0 text-xs text-neutral-400">
+                            {mixedMailboxes(state.proposals) && (
+                              <span className="mr-1.5 rounded bg-neutral-100 px-1.5 text-[10.5px] font-medium text-neutral-500">
+                                {p.id.startsWith("ol:") ? "Outlook" : "Gmail"}
+                              </span>
+                            )}
                             {formatDate(p.date)}
                           </span>
                         </span>
@@ -365,4 +370,11 @@ export default function TriageSection() {
       )}
     </section>
   );
+}
+
+// Rows name their inbox only when the list has mail from both. Outlook
+// ids carry an "ol:" prefix (lib/mail/types.ts).
+function mixedMailboxes(proposals: { id: string }[]): boolean {
+  const outlook = proposals.filter((p) => p.id.startsWith("ol:")).length;
+  return outlook > 0 && outlook < proposals.length;
 }

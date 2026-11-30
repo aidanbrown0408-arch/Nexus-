@@ -9,6 +9,7 @@ import {
   type SpeechPosition,
 } from "@/lib/tts";
 import { allowRequest, rateLimitedResponse } from "@/lib/rate-limit";
+import { trackUsage } from "@/lib/usage";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -87,6 +88,11 @@ export async function POST(request: Request) {
         { status: 501 }
       );
     }
+    // Speech is priced by length, not tokens: the characters sent are
+    // what the cost report multiplies out.
+    trackUsage({ userId, feature: "speech" }, `tts:${speechProvider()}`, null, {
+      characters: Math.min(text.trim().length, MAX_SPEECH_CHARS),
+    });
     return new NextResponse(speech.audio, {
       status: 200,
       headers: {

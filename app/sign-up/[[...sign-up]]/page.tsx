@@ -14,7 +14,7 @@ export default function SignUpPage() {
       </Link>
       <SignUp />
       <p className="text-xs text-ink-ghost">
-        Connects securely to Gmail and Google Calendar
+        Connects securely to Gmail, Google Calendar and Outlook
       </p>
     </main>
   );

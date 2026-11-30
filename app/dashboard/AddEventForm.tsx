@@ -42,7 +42,7 @@ type Props = {
 type Target = {
   id: string;
   name: string;
-  source: "google" | "apple";
+  source: "google" | "apple" | "microsoft";
   primary: boolean;
 };
 
@@ -215,7 +215,9 @@ export default function AddEventForm({
 
       if (!res.ok) {
         setError(body?.error ?? "Couldn't add that event.");
-        setNeedsReconnect(body?.code === "scope_missing");
+        setNeedsReconnect(
+          body?.code === "scope_missing" || body?.code === "reauth_required"
+        );
         return;
       }
 
@@ -411,13 +413,19 @@ export default function AddEventForm({
         {/* Grouped by service so it's obvious which device an event will
             show up on, and so two calendars sharing a name (a "Personal"
             on each) can be told apart. */}
-        {(["google", "apple"] as const).map((source) => {
+        {(["google", "microsoft", "apple"] as const).map((source) => {
           const group = targets.filter((t) => t.source === source);
           if (!group.length) return null;
           return (
             <optgroup
               key={source}
-              label={source === "google" ? "Google Calendar" : "iCloud"}
+              label={
+                source === "google"
+                  ? "Google Calendar"
+                  : source === "microsoft"
+                    ? "Outlook"
+                    : "iCloud"
+              }
             >
               {group.map((t) => (
                 <option key={`${t.source}:${t.id}`} value={`${t.source}:${t.id}`}>
@@ -432,8 +440,8 @@ export default function AddEventForm({
 
       {!loadingTargets && targets.length === 0 && (
         <p className="mt-1 text-xs text-neutral-500">
-          No calendars you can write to. Reconnect Google to grant event
-          access, or connect iCloud.
+          No calendars you can write to. Reconnect Google or Microsoft to
+          grant event access, or connect iCloud.
         </p>
       )}
 
@@ -448,8 +456,15 @@ export default function AddEventForm({
         <p className="mt-2 rounded-xl bg-red-50 px-2.5 py-1.5 text-xs text-red-800">
           {error}{" "}
           {needsReconnect && (
-            <a href="/api/google/connect" className="font-medium underline">
-              Reconnect Google
+            <a
+              href={
+                selected?.source === "microsoft"
+                  ? "/api/microsoft/connect"
+                  : "/api/google/connect"
+              }
+              className="font-medium underline"
+            >
+              {selected?.source === "microsoft" ? "Reconnect Microsoft" : "Reconnect Google"}
             </a>
           )}
         </p>

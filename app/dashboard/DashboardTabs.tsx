@@ -2,6 +2,8 @@
 
 import { Suspense, useCallback } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useAuth } from "@clerk/nextjs";
+import { claimSnapshots } from "@/lib/client-snapshot";
 import Board from "./Board";
 import BriefSection from "./BriefSection";
 import ChatSection from "./ChatSection";
@@ -21,6 +23,11 @@ function DashboardTabsInner() {
   const searchParams = useSearchParams();
   const pathname = usePathname();
   const router = useRouter();
+  // Before any panel below reads its snapshot: a different user than
+  // the one the snapshots belong to wipes them. Idempotent, so calling
+  // it during render is safe.
+  const { userId } = useAuth();
+  claimSnapshots(userId);
 
   const view = parseView(searchParams.get("view"));
 
@@ -37,7 +44,19 @@ function DashboardTabsInner() {
     [pathname, router, searchParams]
   );
 
-  if (view === "board") return <Board onOpenPage={go} />;
+  if (view === "board" || view === "brief") return <Board onOpenPage={go} />;
+
+  // The full conversation gets its own page instead of sitting in the
+  // middle of Home.
+  if (view === "assistant") {
+    return (
+      <div className="flex flex-col py-6 lg:h-screen lg:py-7">
+        <div className="min-h-[70vh] flex-1 lg:min-h-0">
+          <ChatSection />
+        </div>
+      </div>
+    );
+  }
 
   // Every page keeps the assistant on it, collapsed to a slim bar, so
   // leaving the inbox or the calendar doesn't mean leaving Nexus.

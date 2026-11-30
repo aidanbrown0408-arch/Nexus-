@@ -1,6 +1,7 @@
-import { google } from "googleapis";
+import { google } from "./google-apis";
 import type { OAuth2Client } from "google-auth-library";
 import { toGoogleRecurrence, type Recurrence } from "./recurrence";
+import type { EventSource } from "./events";
 
 // Creating and deleting calendar events.
 //
@@ -27,7 +28,7 @@ import { toGoogleRecurrence, type Recurrence } from "./recurrence";
 export type WritableCalendar = {
   id: string;
   name: string;
-  source: "google" | "apple";
+  source: EventSource;
   primary: boolean;
 };
 

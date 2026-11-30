@@ -2,6 +2,8 @@
 
 import { PanelIcon, PanelIconButton } from "./PanelActions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { dropSnapshot, readSnapshot, writeSnapshot } from "@/lib/client-snapshot";
+import { useCalendarChanges } from "./signals";
 import AppleConnectForm from "./AppleConnectForm";
 import AddEventForm from "./AddEventForm";
 import EventRow from "./EventRow";
@@ -27,7 +29,23 @@ type SourceStatus =
   | "auth_failed"
   | "error";
 
-type Sources = { google: SourceStatus; apple: SourceStatus };
+// `microsoft` is optional so a snapshot cached before Outlook existed
+// still reads cleanly — absent means not connected.
+type Sources = { google: SourceStatus; apple: SourceStatus; microsoft?: SourceStatus };
+
+const CALENDAR_SNAPSHOT = "calendar";
+
+type CalendarSnapshot = {
+  days: Range;
+  events: EventSummary[];
+  sources: Sources | null;
+  googleCanWrite: boolean;
+  microsoftCanWrite?: boolean;
+  prep: Record<string, PrepItem[]>;
+  generated: string[];
+  truncated: boolean;
+  updatedAt: Date;
+};
 
 type Status =
   | { kind: "loading" }
@@ -78,8 +96,11 @@ export default function CalendarSection({
 
   // The window the card is showing. Whitelisted server-side too — this
   // value reaches a Google API call and an iCloud time-range query.
-  const [days, setDays] = useState<Range>(7);
-  const [truncated, setTruncated] = useState(false);
+  // What this card last showed, if it was on screen earlier in this tab:
+  // it starts from that instead of a spinner and refreshes behind it.
+  const [snapshot] = useState(() => readSnapshot<CalendarSnapshot>(CALENDAR_SNAPSHOT));
+  const [days, setDays] = useState<Range>(() => snapshot?.days ?? 7);
+  const [truncated, setTruncated] = useState(() => snapshot?.truncated ?? false);
   // Same Expand / Collapse affordance the Inbox panel has.
   const [expanded, setExpanded] = useState(true);
 
@@ -96,18 +117,59 @@ export default function CalendarSection({
   // When the newest request last came back, so a refresh triggered by
   // tabbing back to the page can skip the round-trip if it just ran.
   const lastFetchedAt = useRef(0);
-  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
-  const [status, setStatus] = useState<Status>({ kind: "loading" });
-  const [events, setEvents] = useState<EventSummary[]>([]);
-  const [sources, setSources] = useState<Sources | null>(null);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(
+    () => snapshot?.updatedAt ?? null
+  );
+  const [status, setStatus] = useState<Status>(() =>
+    snapshot ? { kind: "ready" } : { kind: "loading" }
+  );
+  const [events, setEvents] = useState<EventSummary[]>(() => snapshot?.events ?? []);
+  const [sources, setSources] = useState<Sources | null>(() => snapshot?.sources ?? null);
   // Google can list a calendar it isn't allowed to change — two separate
   // consents on one screen. Tracked so the panel can say so up front
   // rather than letting a Delete click discover it.
-  const [googleCanWrite, setGoogleCanWrite] = useState(true);
+  const [googleCanWrite, setGoogleCanWrite] = useState(
+    () => snapshot?.googleCanWrite ?? true
+  );
+  // Same split on the Microsoft side: a work tenant can allow reading
+  // calendars and refuse writing them.
+  const [microsoftCanWrite, setMicrosoftCanWrite] = useState(
+    () => snapshot?.microsoftCanWrite ?? true
+  );
+  // Which Microsoft account is connected — personal and work accounts
+  // look identical otherwise. Read from the status route once connected.
+  const [microsoftEmail, setMicrosoftEmail] = useState<string | null>(null);
+  const [microsoftNote, setMicrosoftNote] = useState<string | null>(null);
+  // Outlook mail on/off for the connected Microsoft account. Null until
+  // the status call answers.
+  const [outlookMail, setOutlookMail] = useState<{ enabled: boolean } | null>(null);
+  const [outlookMailBusy, setOutlookMailBusy] = useState(false);
   // Prep lives here rather than inside each row so it survives a refresh
   // and so the header can count what's outstanding across the week.
-  const [prep, setPrep] = useState<Record<string, PrepItem[]>>({});
-  const [generated, setGenerated] = useState<Set<string>>(new Set());
+  const [prep, setPrep] = useState<Record<string, PrepItem[]>>(() => snapshot?.prep ?? {});
+  const [generated, setGenerated] = useState<Set<string>>(
+    () => new Set(snapshot?.generated ?? [])
+  );
+
+  // Mirrored as it changes — prep ticked off, an event added — so the
+  // next mount starts from exactly what was last on screen.
+  useEffect(() => {
+    if (status.kind === "ready" && updatedAt) {
+      writeSnapshot<CalendarSnapshot>(CALENDAR_SNAPSHOT, {
+        days,
+        events,
+        sources,
+        googleCanWrite,
+        microsoftCanWrite,
+        prep,
+        generated: [...generated],
+        truncated,
+        updatedAt,
+      });
+    } else if (status.kind === "disconnected") {
+      dropSnapshot(CALENDAR_SNAPSHOT);
+    }
+  }, [status, days, events, sources, googleCanWrite, microsoftCanWrite, prep, generated, truncated, updatedAt]);
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [showAppleForm, setShowAppleForm] = useState(false);
@@ -211,6 +273,7 @@ export default function CalendarSection({
         events: EventSummary[];
         sources: Sources;
         googleCanWrite?: boolean;
+        microsoftCanWrite?: boolean;
         prep: Record<string, PrepItem[]>;
         generated: string[];
         truncated?: boolean;
@@ -219,6 +282,7 @@ export default function CalendarSection({
       setEvents(body.events ?? []);
       setSources(body.sources);
       setGoogleCanWrite(body.googleCanWrite !== false);
+      setMicrosoftCanWrite(body.microsoftCanWrite !== false);
       setPrep(body.prep ?? {});
       setGenerated(new Set(body.generated ?? []));
       setTruncated(Boolean(body.truncated));
@@ -279,6 +343,10 @@ export default function CalendarSection({
       document.removeEventListener("visibilitychange", onFocus);
     };
   }, [fetchEvents]);
+
+  // A prep list made from the brief, or an event the assistant added,
+  // shows up here immediately rather than at the next poll.
+  useCalendarChanges(fetchEvents);
 
   const handleItemsChange = useCallback(
     (eventKey: string, items: PrepItem[]) => {
@@ -345,6 +413,66 @@ export default function CalendarSection({
 
   const googleConnected = sources ? sources.google !== "not_connected" : false;
   const appleConnected = sources ? sources.apple !== "not_connected" : false;
+  const microsoftConnected = sources?.microsoft
+    ? sources.microsoft !== "not_connected"
+    : false;
+  const anyConnected = googleConnected || appleConnected || microsoftConnected;
+  const connectedCount = [googleConnected, appleConnected, microsoftConnected].filter(
+    Boolean
+  ).length;
+
+  useEffect(() => {
+    // The chip only renders while connected, so a stale address from a
+    // previous connection is never shown — no need to clear it here.
+    if (!microsoftConnected) return;
+    let cancelled = false;
+    fetch("/api/microsoft/status", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { email?: string | null; mail?: { enabled?: boolean } } | null) => {
+        if (cancelled) return;
+        setMicrosoftEmail(body?.email ?? null);
+        setOutlookMail(body?.mail ? { enabled: body.mail.enabled === true } : null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [microsoftConnected]);
+
+  // Only this connection goes — Google and Apple rows are separate and
+  // untouched. Microsoft has no per-app revoke, so the note says where
+  // to remove Nexus at Microsoft's end too.
+  const disconnectMicrosoft = useCallback(async () => {
+    const res = await fetch("/api/microsoft/disconnect", { method: "POST" });
+    if (res.ok) {
+      setMicrosoftNote(
+        "Microsoft disconnected — Nexus deleted its access. To remove the app at Microsoft too, see account.live.com/consent/Manage (personal) or myapps.microsoft.com (work)."
+      );
+    }
+    fetchEvents();
+  }, [fetchEvents]);
+
+  // Turning Outlook mail on goes through Microsoft's consent screen the
+  // first time (the route answers with where to send the browser);
+  // turning it off is immediate.
+  const toggleOutlookMail = useCallback(async (enabled: boolean) => {
+    setOutlookMailBusy(true);
+    try {
+      const res = await fetch("/api/microsoft/mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { connect?: string; enabled?: boolean };
+      if (body.connect) {
+        window.location.href = body.connect;
+        return;
+      }
+      if (res.ok) setOutlookMail({ enabled: body.enabled === true });
+    } finally {
+      setOutlookMailBusy(false);
+    }
+  }, []);
 
   // Only counts prep for events still on screen — an item attached to an
   // event that has since passed shouldn't keep nagging from the header.
@@ -480,7 +608,7 @@ export default function CalendarSection({
         )}
         {/* Adding lives up here, not buried below the grid — the thing
             you reach for most from a calendar shouldn't need a scroll. */}
-        {status.kind === "ready" && (googleConnected || appleConnected) && (
+        {status.kind === "ready" && anyConnected && (
           <button
             type="button"
             onClick={openAddBlank}
@@ -509,7 +637,7 @@ export default function CalendarSection({
             {events.length} event{events.length === 1 ? "" : "s"}{" "}
             {days === 1 ? "today" : `in the next ${RANGE_LABEL[days]}`}.
           </p>
-          {status.kind === "ready" && (googleConnected || appleConnected) && (
+          {status.kind === "ready" && anyConnected && (
             <button
               type="button"
               onClick={openAddBlank}
@@ -536,7 +664,7 @@ export default function CalendarSection({
 
         {status.kind === "disconnected" && (
           <p className="text-sm text-neutral-500">
-            Connect Google or Apple below to see your upcoming events here.
+            Connect Google, Microsoft or Apple below to see your upcoming events here.
           </p>
         )}
 
@@ -596,6 +724,49 @@ export default function CalendarSection({
               </p>
             )}
 
+            {sources?.microsoft === "scope_missing" && (
+              <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                Microsoft is connected but didn&apos;t grant calendar access, so
+                none of your Outlook events are showing.{" "}
+                <a
+                  href="/api/microsoft/connect"
+                  className="font-medium underline underline-offset-2"
+                >
+                  Reconnect Microsoft
+                </a>
+                .
+              </p>
+            )}
+
+            {sources?.microsoft === "auth_expired" && (
+              <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                Outlook unavailable — your Microsoft connection expired, so
+                none of your Outlook events are showing.{" "}
+                <a
+                  href="/api/microsoft/connect"
+                  className="font-medium underline underline-offset-2"
+                >
+                  Reconnect Microsoft
+                </a>{" "}
+                — your other calendars are unaffected.
+              </p>
+            )}
+
+            {sources?.microsoft === "ok" && !microsoftCanWrite && (
+              <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                Outlook is showing your events but hasn&apos;t granted
+                permission to change them. Edit and Delete will fail on
+                Outlook events until that&apos;s granted.{" "}
+                <a
+                  href="/api/microsoft/connect"
+                  className="font-medium underline underline-offset-2"
+                >
+                  Reconnect and allow calendar changes
+                </a>
+                .
+              </p>
+            )}
+
             {sources?.apple === "auth_failed" && (
               <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
                 Apple isn&apos;t accepting your app-specific password
@@ -611,11 +782,27 @@ export default function CalendarSection({
               </p>
             )}
 
-            {(sources?.google === "error" || sources?.apple === "error") && (
+            {(sources?.google === "error" ||
+              sources?.apple === "error" ||
+              sources?.microsoft === "error") && (
               <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
-                Couldn&apos;t reach{" "}
-                {sources.google === "error" ? "Google" : "iCloud"} just now,
-                so some events may be missing.
+                {sources.microsoft === "error" &&
+                sources.google !== "error" &&
+                sources.apple !== "error" ? (
+                  <>Outlook unavailable just now, so some events may be missing.</>
+                ) : (
+                  <>
+                    Couldn&apos;t reach{" "}
+                    {[
+                      sources.google === "error" && "Google",
+                      sources.microsoft === "error" && "Outlook",
+                      sources.apple === "error" && "iCloud",
+                    ]
+                      .filter(Boolean)
+                      .join(" or ")}{" "}
+                    just now, so some events may be missing.
+                  </>
+                )}
               </p>
             )}
 
@@ -646,7 +833,7 @@ export default function CalendarSection({
                   selectedKey={selectedKey}
                   onSelect={toggleSelected}
                   onAddSlot={
-                    googleConnected || appleConnected ? openAddAt : undefined
+                    anyConnected ? openAddAt : undefined
                   }
                   palette={calendarPalette}
                 />
@@ -665,7 +852,7 @@ export default function CalendarSection({
                   selectedKey={selectedKey}
                   onSelect={toggleSelected}
                   onAddSlot={
-                    googleConnected || appleConnected
+                    anyConnected
                       ? (date) => openAddAt(date)
                       : undefined
                   }
@@ -698,7 +885,7 @@ export default function CalendarSection({
                 the bottom of the list — there's no grid to hand a
                 clicked date to, so the header/preview button and this
                 link both just open the same blank modal. */}
-            {days === 90 && (googleConnected || appleConnected) && (
+            {days === 90 && anyConnected && (
               <button
                 type="button"
                 onClick={openAddBlank}
@@ -738,6 +925,52 @@ export default function CalendarSection({
               </a>
             )}
 
+            {microsoftConnected ? (
+              <span className="flex items-center gap-2 rounded-full bg-surface-sunken px-3 py-1 text-xs font-medium text-neutral-600">
+                <span className="whitespace-nowrap">Microsoft connected</span>
+                {microsoftEmail && (
+                  <span className="max-w-[12rem] truncate text-neutral-400" title={microsoftEmail}>
+                    {microsoftEmail}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={disconnectMicrosoft}
+                  className="text-neutral-400 transition-colors hover:text-neutral-700"
+                >
+                  Disconnect
+                </button>
+              </span>
+            ) : null}
+            {microsoftConnected && outlookMail ? (
+              <span className="flex items-center gap-2 rounded-full bg-surface-sunken px-3 py-1 text-xs font-medium text-neutral-600">
+                <span className="whitespace-nowrap">
+                  Outlook mail: {outlookMail.enabled ? "on" : "off"}
+                </span>
+                <button
+                  type="button"
+                  disabled={outlookMailBusy}
+                  onClick={() => toggleOutlookMail(!outlookMail.enabled)}
+                  className="text-neutral-400 transition-colors hover:text-neutral-700 disabled:opacity-60"
+                  title={
+                    outlookMail.enabled
+                      ? "Stop Nexus reading and tidying your Outlook mail. Calendar stays connected."
+                      : "Let Nexus read your Outlook inbox, draft replies (never send), tidy and filter it."
+                  }
+                >
+                  {outlookMail.enabled ? "Turn off" : "Turn on"}
+                </button>
+              </span>
+            ) : null}
+            {microsoftConnected ? null : (
+              <a
+                href="/api/microsoft/connect"
+                className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
+              >
+                Connect Microsoft
+              </a>
+            )}
+
             {appleConnected ? (
               <span className="flex items-center gap-2 rounded-full bg-surface-sunken px-3 py-1 text-xs font-medium text-neutral-600">
                 Apple connected
@@ -758,6 +991,9 @@ export default function CalendarSection({
                 Connect Apple
               </button>
             )}
+            {microsoftNote && (
+              <p className="w-full text-xs text-neutral-500">{microsoftNote}</p>
+            )}
           </footer>
         )
       )}
@@ -776,7 +1012,7 @@ export default function CalendarSection({
           so one modal slot covers both. Rendered fixed to the viewport,
           so it shows up centered immediately regardless of where the
           panel is scrolled to. */}
-      {addOpen && (googleConnected || appleConnected) && (
+      {addOpen && anyConnected && (
         <CalendarModal title="Add an event" onClose={closeAdd}>
           <AddEventForm
             open={addOpen}
@@ -808,7 +1044,7 @@ export default function CalendarSection({
               onDeleted={handleDeleted}
               onUpdated={handleUpdated}
               color={colorFor(selectedEvent, calendarPalette)}
-              showCalendarName={googleConnected && appleConnected}
+              showCalendarName={connectedCount > 1}
             />
           </ul>
         </CalendarModal>

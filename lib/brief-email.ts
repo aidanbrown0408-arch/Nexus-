@@ -90,6 +90,36 @@ export function renderBriefEmail(brief: Brief, to: string): Email {
     text.push("");
   }
 
+  // Founder sections — same three lists as the dashboard.
+  const founderBlocks: { title: string; lines: string[] }[] = [
+    {
+      title: "Waiting on you",
+      lines: (brief.waitingOnYou ?? []).map((w) => `${w.who} — ${w.about}`),
+    },
+    {
+      title: "Money moving",
+      lines: (brief.moneyMoves ?? []).map(
+        (m) =>
+          `${m.direction === "in" ? "In" : m.direction === "out" ? "Owed" : "Issue"}: ${m.what}${m.amount ? ` (${m.amount})` : ""}`
+      ),
+    },
+    {
+      title: "You said you'd",
+      lines: (brief.promises ?? []).map((p) => `${p.what}${p.due ? ` — due ${p.due}` : ""}`),
+    },
+  ].filter((b) => b.lines.length);
+  for (const block of founderBlocks) {
+    html.push(
+      `<tr><td style="padding:14px 28px 0 28px;">`,
+      `<p style="margin:0 0 6px 0;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:#a3a3a3;">${escapeHtml(block.title)}</p>`,
+      ...block.lines.map(
+        (line) => `<p style="margin:0 0 4px 0;font-size:14px;line-height:1.5;color:#404040;">${escapeHtml(line)}</p>`
+      ),
+      `</td></tr>`
+    );
+    text.push(block.title.toUpperCase(), ...block.lines.map((l) => `- ${l}`), "");
+  }
+
   if (brief.scheduleNote) {
     html.push(
       `<tr><td style="padding:6px 28px 0 28px;">`,

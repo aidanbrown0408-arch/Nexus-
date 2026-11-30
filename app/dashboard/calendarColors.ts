@@ -45,7 +45,14 @@ export function calendarLabel(event: {
   calendarName: string | null;
   source: EventSummary["source"];
 }): string {
-  return event.calendarName ?? (event.source === "apple" ? "iCloud" : "Google");
+  return event.calendarName ?? sourceName(event.source);
+}
+
+// The service's own name, as the user knows it.
+export function sourceName(source: EventSummary["source"]): string {
+  if (source === "apple") return "iCloud";
+  if (source === "microsoft") return "Outlook";
+  return "Google";
 }
 
 // Alphabetical rather than first-seen: first-seen would reassign colors

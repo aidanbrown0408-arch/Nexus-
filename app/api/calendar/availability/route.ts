@@ -13,6 +13,12 @@ import {
   type BusyBlock,
 } from "@/lib/availability";
 import { fetchAppleEvents, getAppleCredentials } from "@/lib/apple";
+import {
+  CALENDARS_READWRITE_SCOPE,
+  getMicrosoftClientForUser,
+  hasScope as hasMicrosoftScope,
+} from "@/lib/microsoft";
+import { fetchOutlookEvents } from "@/lib/outlook";
 import { getProfile } from "@/lib/profile";
 import { errorMessage } from "@/lib/supabase";
 
@@ -123,7 +129,26 @@ export async function POST(request: NextRequest) {
       console.error("Apple busy lookup failed", errorMessage(err));
     }
 
-    if (!googleChecked && !appleChecked) {
+    // Outlook: Graph does have a getSchedule (free/busy) API, but it needs
+    // Calendars.Read.Shared for anyone but yourself. For the user's own
+    // time, the events themselves are the answer, the same as iCloud.
+    let microsoftChecked = false;
+    try {
+      const msClient = await getMicrosoftClientForUser(userId);
+      if (
+        msClient &&
+        (hasMicrosoftScope(msClient.scope, CALENDARS_READWRITE_SCOPE) ||
+          hasMicrosoftScope(msClient.scope, "Calendars.Read"))
+      ) {
+        const events = await fetchOutlookEvents(msClient, spec.daysAhead, spec.timeZone);
+        busy.push(...eventsToBusy(events));
+        microsoftChecked = true;
+      }
+    } catch (err) {
+      console.error("Outlook busy lookup failed", errorMessage(err));
+    }
+
+    if (!googleChecked && !appleChecked && !microsoftChecked) {
       return NextResponse.json(
         {
           error: "No calendar Nexus can read. Connect one first.",
@@ -138,7 +163,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       slots,
       unknownGuests,
-      checked: { google: googleChecked, apple: appleChecked },
+      checked: { google: googleChecked, apple: appleChecked, microsoft: microsoftChecked },
     });
   } catch (err) {
     console.error("Availability failed", errorMessage(err));

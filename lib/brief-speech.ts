@@ -222,6 +222,31 @@ export function briefToSpeech(brief: Brief | null | undefined): string {
     if (reason) parts.push(reason);
   });
 
+  // Founder sections, kept short for the ear: names and what's owed,
+  // not every line the screen shows.
+  const waiting = Array.isArray(brief.waitingOnYou) ? brief.waitingOnYou : [];
+  if (waiting.length) {
+    const names = waiting.slice(0, 3).map((w) => speakableText(w.who).trim()).filter(Boolean);
+    const more = waiting.length > names.length ? `, and ${waiting.length - names.length} more` : "";
+    if (names.length) {
+      parts.push(
+        `Waiting on a reply from you: ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0]}${more}.`
+      );
+    }
+  }
+  const money = Array.isArray(brief.moneyMoves) ? brief.moneyMoves : [];
+  if (money.length) {
+    const first = money[0];
+    parts.push(
+      `On money: ${speakableText(first.what).trim()}${first.amount ? `, ${speakableText(first.amount).trim()}` : ""}.` +
+        (money.length > 1 ? ` Plus ${money.length - 1} more on screen.` : "")
+    );
+  }
+  const promises = Array.isArray(brief.promises) ? brief.promises : [];
+  if (promises.length) {
+    parts.push(`You said you'd ${speakableText(promises[0].what).trim().replace(/^[A-Z]/, (c) => c.toLowerCase())}.`);
+  }
+
   const scheduleNote = clause(brief.scheduleNote ?? "");
   if (scheduleNote) {
     // Lower-case the first letter only where it's safe to: a note that

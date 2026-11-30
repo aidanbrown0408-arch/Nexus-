@@ -1,11 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
+import { getMailbox } from "@/lib/mail/registry";
 import {
-  getAuthorizedClientForUser,
-  hasScope,
-  GMAIL_MODIFY_SCOPE,
-} from "@/lib/google";
-import { applyLabel, archiveMessages, ensureLabel } from "@/lib/gmail";
+  groupByProvider,
+  MAILBOX_LABEL,
+  providerOfId,
+  type MailTag,
+} from "@/lib/mail/types";
 import { actionTarget, logAction } from "@/lib/actions";
 import { errorMessage } from "@/lib/supabase";
 
@@ -18,8 +19,8 @@ const MAX_IDS = 100;
 //
 // This is the batchable action, and it's allowed to be because archiving
 // is a complete no-op on the message itself — Gmail's INBOX is just a
-// label, so removing it loses nothing and putting it back restores
-// everything. Compare the trash sweep, which is capped and previewed.
+// label, and Outlook's Archive is a folder move Nexus records the way
+// back from, so putting it back restores everything. Compare the trash sweep, which is capped and previewed.
 //
 // The ids come from the client, which is fine here: the user ticked these
 // boxes, and the worst a forged id could do is archive a message the same
@@ -66,61 +67,97 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
-      return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
-        { status: 400 }
-      );
-    }
-    if (!hasScope(client.credentials.scope, GMAIL_MODIFY_SCOPE)) {
-      return NextResponse.json(
-        {
-          error: "Nexus needs permission to archive your mail.",
-          code: "scope_missing",
-        },
-        { status: 403 }
-      );
-    }
-
-    // Label first, archive second. If the label fails the mail is still
-    // in the inbox and the user can retry the whole thing; the other
-    // order would leave messages archived and unlabelled, which is
-    // harder to notice and harder to find again.
+    // Each mailbox's share is archived and logged on its own, so every
+    // undo goes back to the account the messages came from. For a
+    // Gmail-only user there is exactly one group, and this is the same
+    // two writes and two log rows as before.
+    const groups = groupByProvider(ids);
     let appliedLabel: { id: string; name: string } | null = null;
-    if (labelName || labelId) {
-      const label = labelName
-        ? await ensureLabel(client, labelName)
-        : { id: labelId as string, name: labelId as string, system: false };
-      await applyLabel(client, ids, label.id);
-      appliedLabel = { id: label.id, name: label.name };
+    let lastAction: Awaited<ReturnType<typeof logAction>> = null;
 
-      // Logged separately from the archive so each can be undone on its
-      // own — un-archiving without stripping the label is a reasonable
-      // thing to want.
-      await logAction(userId, {
-        kind: "label",
-        summary: `Labelled ${ids.length} message${
-          ids.length === 1 ? "" : "s"
-        } "${appliedLabel.name}"`,
-        target: actionTarget.messages(ids, appliedLabel.id),
-        undo: "remove_label",
+    // The label the user picked from the list belongs to one mailbox.
+    // The other mailbox gets a tag of the same name.
+    let pickedLabelName: string | undefined;
+
+    for (const [provider, group] of groups) {
+      const name = MAILBOX_LABEL[provider];
+      const mailbox = await getMailbox(userId, provider);
+      if (!mailbox) {
+        return NextResponse.json(
+          { error: `${name} not connected`, code: "not_connected" },
+          { status: 400 }
+        );
+      }
+      if (!mailbox.capabilities().modify) {
+        return NextResponse.json(
+          {
+            error: "Nexus needs permission to archive your mail.",
+            code: "scope_missing",
+          },
+          { status: 403 }
+        );
+      }
+
+      // Label first, archive second. If the label fails the mail is still
+      // in the inbox and the user can retry the whole thing; the other
+      // order would leave messages archived and unlabelled, which is
+      // harder to notice and harder to find again.
+      if (labelName || labelId) {
+        let label: MailTag;
+        if (labelName) {
+          label = await mailbox.ensureTag(labelName);
+        } else if (labelId && providerOfId(labelId) === provider) {
+          label = { id: labelId, name: labelId };
+          if (!pickedLabelName && groups.size > 1) {
+            const known = await mailbox.listTags().catch(() => []);
+            pickedLabelName = known.find((t) => t.id === labelId)?.name;
+          }
+        } else {
+          if (!pickedLabelName && labelId) {
+            const owner = await getMailbox(userId, providerOfId(labelId)).catch(() => null);
+            const known = owner ? await owner.listTags().catch(() => []) : [];
+            pickedLabelName = known.find((t) => t.id === labelId)?.name;
+          }
+          if (!pickedLabelName) {
+            return NextResponse.json(
+              { error: "Couldn't find that label.", code: "archive_failed" },
+              { status: 400 }
+            );
+          }
+          label = await mailbox.ensureTag(pickedLabelName);
+        }
+        const tagUndo = await mailbox.tag(group, label);
+        appliedLabel = { id: label.id, name: label.name };
+
+        // Logged separately from the archive so each can be undone on its
+        // own — un-archiving without stripping the label is a reasonable
+        // thing to want.
+        await logAction(userId, {
+          kind: "label",
+          summary: `Labelled ${group.length} message${
+            group.length === 1 ? "" : "s"
+          } "${appliedLabel.name}"${groups.size > 1 ? ` in ${name}` : ""}`,
+          target: { ...actionTarget.messages(group, label.id), ...tagUndo },
+          undo: "remove_label",
+        });
+      }
+
+      const archiveUndo = await mailbox.archive(group);
+
+      lastAction = await logAction(userId, {
+        kind: "archive",
+        summary: `Archived ${group.length} message${group.length === 1 ? "" : "s"}${
+          groups.size > 1 ? ` in ${name}` : ""
+        }`,
+        target: { ...actionTarget.messages(group), ...archiveUndo },
+        undo: "unarchive",
       });
     }
-
-    await archiveMessages(client, ids);
-
-    const action = await logAction(userId, {
-      kind: "archive",
-      summary: `Archived ${ids.length} message${ids.length === 1 ? "" : "s"}`,
-      target: actionTarget.messages(ids),
-      undo: "unarchive",
-    });
 
     return NextResponse.json({
       archived: ids.length,
       label: appliedLabel,
-      actionId: action?.id ?? null,
+      actionId: lastAction?.id ?? null,
     });
   } catch (err) {
     console.error("Archive failed", errorMessage(err));

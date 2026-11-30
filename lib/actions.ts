@@ -1,3 +1,4 @@
+import { invalidateUserData } from "./ttl-cache";
 import { getSupabaseAdmin, type ActionLogRow } from "./supabase";
 
 // The action log: every change Nexus makes to someone's account, in one
@@ -90,6 +91,9 @@ export async function logAction(
     undo: UndoKind;
   }
 ): Promise<ActionRecord | null> {
+  // Every change Nexus makes to mail or calendars is logged here, which
+  // makes this the one place that reliably knows cached reads are stale.
+  invalidateUserData(userId);
   try {
     const supabase = getSupabaseAdmin();
     const { data, error } = await supabase

@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import {
   CALENDAR_EVENTS_SCOPE,
+  forgetGoogleClient,
   getOAuthClient,
   hasScope,
   missingScopes,
@@ -9,6 +10,7 @@ import {
 } from "@/lib/google";
 import { openSecret, sealSecret, secretsMatch } from "@/lib/crypto";
 import { getSupabaseAdmin } from "@/lib/supabase";
+import { invalidateUserData } from "@/lib/ttl-cache";
 
 export const runtime = "nodejs";
 
@@ -106,6 +108,11 @@ export async function GET(req: NextRequest) {
       { onConflict: "user_id" }
     );
     if (error) throw error;
+    // A client cached from the old grant would keep its old scopes.
+    forgetGoogleClient(userId);
+    // And mail or events cached from it may belong to a different
+    // Google account than the one just connected.
+    invalidateUserData(userId);
 
     // Google's consent screen is a list of checkboxes, and "Continue"
     // works with any subset ticked. Reporting a plain "connected" after

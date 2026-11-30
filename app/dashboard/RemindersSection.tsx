@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PrepTodo } from "@/lib/prep";
+import type { EventSummary } from "@/lib/events";
+import type { LinkableEvent } from "@/lib/event-link";
 import {
   dueBucket,
   effectiveDueDate,
@@ -87,9 +89,100 @@ function captionFor(item: PrepTodo, bucket: DueBucket): string {
   return [context, timing].filter(Boolean).join(" · ");
 }
 
+// Same order as the server's listTodoItems: effective date, undated last.
+function byEffectiveDate(a: PrepTodo, b: PrepTodo): number {
+  const aDate = effectiveDueDate(a);
+  const bDate = effectiveDueDate(b);
+  if (!aDate && !bDate) return 0;
+  if (!aDate) return 1;
+  if (!bDate) return -1;
+  return Date.parse(aDate) - Date.parse(bDate);
+}
+
+// --- events to link to -------------------------------------------------
+
+// How far ahead the event picker looks. A month covers "prep for the
+// offsite" without asking two calendar APIs for a quarter's worth of
+// events every time someone opens a dropdown.
+const LINK_WINDOW_DAYS = 30;
+
+type EventsState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ready"; events: LinkableEvent[] }
+  | { kind: "error"; message: string };
+
+function eventOptionLabel(event: LinkableEvent): string {
+  const when = new Date(event.start);
+  const day = when.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  const time = timeLabel(event.start);
+  return `${day}${time ? `, ${time}` : ""} — ${event.summary || "Untitled event"}`;
+}
+
+// The picker: a native select, because it's the one control that's
+// already right on a phone, with a keyboard and with a screen reader.
+function EventPicker({
+  state,
+  value,
+  onChange,
+  onRetry,
+  label,
+  autoFocus,
+}: {
+  state: EventsState;
+  value: string;
+  onChange: (key: string) => void;
+  onRetry: () => void;
+  label: string;
+  autoFocus?: boolean;
+}) {
+  if (state.kind === "error") {
+    return (
+      <span className="text-[12px] text-red-700">
+        {state.message}{" "}
+        <button type="button" onClick={onRetry} className="underline">
+          Retry
+        </button>
+      </span>
+    );
+  }
+
+  const events = state.kind === "ready" ? state.events : [];
+  return (
+    <select
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      disabled={state.kind !== "ready" || events.length === 0}
+      aria-label={label}
+      autoFocus={autoFocus}
+      className="min-w-0 max-w-full rounded-lg border border-line bg-surface-soft px-2 py-1.5 text-[13px] text-ink outline-none focus:border-accent-600 disabled:opacity-60"
+    >
+      <option value="">
+        {state.kind !== "ready"
+          ? "Loading events…"
+          : events.length === 0
+            ? "No upcoming events"
+            : "Choose an event…"}
+      </option>
+      {events.map((event) => (
+        <option key={event.key} value={event.key}>
+          {eventOptionLabel(event)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 // --- the add box --------------------------------------------------------
 
-type DueChoice = "none" | "today" | "tomorrow" | "date";
+// "event" isn't a date, but it answers the same question — when is this
+// due? — so it sits in the same control: a reminder linked to a meeting is
+// due when the meeting is.
+type DueChoice = "none" | "today" | "tomorrow" | "date" | "event";
 
 // Local noon, not midnight. A date turned into an ISO instant at midnight
 // lands on the previous day for anyone west of UTC, which would file
@@ -100,7 +193,10 @@ function atNoon(date: Date): string {
   return d.toISOString();
 }
 
-function resolveDue(choice: DueChoice, typed: string): string | null {
+function resolveDue(
+  choice: Exclude<DueChoice, "event">,
+  typed: string
+): string | null {
   if (choice === "none") return null;
   if (choice === "today") return atNoon(new Date());
   if (choice === "tomorrow") {
@@ -133,7 +229,61 @@ export default function RemindersSection({
   const [due, setDue] = useState<DueChoice>("none");
   const [typedDate, setTypedDate] = useState("");
   const [adding, setAdding] = useState(false);
+  const [draftEventKey, setDraftEventKey] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Events load lazily — only once someone actually reaches for a picker.
+  // The list itself never needs them (every row carries its event's name
+  // and start), and fetching calendars on every visit to this tab would
+  // make it as slow as the Calendar tab for no reason.
+  const [eventsState, setEventsState] = useState<EventsState>({ kind: "idle" });
+  const [linkingId, setLinkingId] = useState<string | null>(null);
+
+  const loadEvents = useCallback(async () => {
+    setEventsState({ kind: "loading" });
+    try {
+      const res = await fetch(`/api/calendar/events?days=${LINK_WINDOW_DAYS}`, {
+        cache: "no-store",
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        events?: EventSummary[];
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok) {
+        throw new Error(
+          body.code === "not_connected"
+            ? "Connect a calendar to link events."
+            : body.error ?? "Couldn't load your events."
+        );
+      }
+      // Today's finished events come back too (the board greys them out);
+      // nothing that's already over is worth preparing for.
+      const now = Date.now();
+      const events = (body.events ?? [])
+        .filter((event) => Date.parse(event.end) > now)
+        .map((event) => ({
+          key: event.key,
+          summary: event.summary,
+          start: event.start,
+        }));
+      setEventsState({ kind: "ready", events });
+    } catch (err) {
+      setEventsState({
+        kind: "error",
+        message: err instanceof Error ? err.message : "Couldn't load your events.",
+      });
+    }
+  }, []);
+
+  const ensureEvents = useCallback(() => {
+    if (eventsState.kind === "idle") loadEvents();
+  }, [eventsState.kind, loadEvents]);
+
+  const findEvent = (key: string): LinkableEvent | null =>
+    eventsState.kind === "ready"
+      ? eventsState.events.find((e) => e.key === key) ?? null
+      : null;
 
   const load = useCallback(async (includeDone: boolean) => {
     try {
@@ -166,12 +316,29 @@ export default function RemindersSection({
     const title = draft.trim();
     if (!title || adding) return;
 
+    const linked = due === "event" ? findEvent(draftEventKey) : null;
+    if (due === "event" && !linked) {
+      setStatus({ kind: "error", message: "Pick an event to link it to." });
+      return;
+    }
+
     setAdding(true);
     try {
       const res = await fetch("/api/prep/items", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, dueAt: resolveDue(due, typedDate) }),
+        // With an event, this is the same call the Calendar tab's "add
+        // prep" makes — the item lands on that event's checklist too.
+        body: JSON.stringify(
+          linked
+            ? {
+                title,
+                eventKey: linked.key,
+                eventSummary: linked.summary,
+                eventStart: linked.start,
+              }
+            : { title, dueAt: resolveDue(due as Exclude<DueChoice, "event">, typedDate) }
+        ),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -186,6 +353,7 @@ export default function RemindersSection({
       setDraft("");
       setDue("none");
       setTypedDate("");
+      setDraftEventKey("");
       setStatus({ kind: "ready" });
       inputRef.current?.focus();
     } catch (err) {
@@ -226,6 +394,47 @@ export default function RemindersSection({
       setStatus({
         kind: "error",
         message: "Couldn't save that. Check your connection and try again.",
+      });
+    } finally {
+      setBusy((current) => {
+        const copy = new Set(current);
+        copy.delete(item.id);
+        return copy;
+      });
+    }
+  }
+
+  // Link to an event, or unlink with null. Waits on the server rather than
+  // guessing: the row moves between date buckets, and where it lands
+  // depends on dates only the server's answer has.
+  async function setLink(item: PrepTodo, event: LinkableEvent | null) {
+    setBusy((current) => new Set(current).add(item.id));
+    try {
+      const res = await fetch(`/api/prep/items/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error ?? "write failed");
+      }
+      const body = (await res.json()) as { item: PrepTodo };
+      // Re-sorted locally by the same rule the server uses, so the row
+      // jumps to its new place without a reload.
+      setItems((current) =>
+        current
+          .map((i) => (i.id === item.id ? body.item : i))
+          .sort(byEffectiveDate)
+      );
+      setLinkingId(null);
+      setStatus({ kind: "ready" });
+    } catch {
+      setStatus({
+        kind: "error",
+        message: event
+          ? "Couldn't link that to the event. Try again."
+          : "Couldn't unlink that. Try again.",
       });
     } finally {
       setBusy((current) => {
@@ -288,13 +497,16 @@ export default function RemindersSection({
           aria-label="New reminder"
           className="nx-input !py-2 flex-1"
         />
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div role="group" aria-label="When it's due" className="nx-segment">
-            {(["none", "today", "tomorrow", "date"] as const).map((choice) => (
+            {(["none", "today", "tomorrow", "date", "event"] as const).map((choice) => (
               <button
                 key={choice}
                 type="button"
-                onClick={() => setDue(choice)}
+                onClick={() => {
+                  setDue(choice);
+                  if (choice === "event") ensureEvents();
+                }}
                 aria-pressed={due === choice}
                 data-active={due === choice}
                 className="!px-3 !py-1 !text-[12px]"
@@ -305,7 +517,9 @@ export default function RemindersSection({
                     ? "Today"
                     : choice === "tomorrow"
                       ? "Tomorrow"
-                      : "Pick"}
+                      : choice === "date"
+                        ? "Pick"
+                        : "Event"}
               </button>
             ))}
           </div>
@@ -318,9 +532,18 @@ export default function RemindersSection({
               className="rounded-lg border border-line bg-surface-soft px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent-600"
             />
           )}
+          {due === "event" && (
+            <EventPicker
+              state={eventsState}
+              value={draftEventKey}
+              onChange={setDraftEventKey}
+              onRetry={loadEvents}
+              label="Event this reminder is for"
+            />
+          )}
           <button
             type="submit"
-            disabled={!draft.trim() || adding}
+            disabled={!draft.trim() || adding || (due === "event" && !draftEventKey)}
             className="nx-btn-quiet nx-btn-sm shrink-0"
           >
             {adding ? "Adding…" : "Add"}
@@ -376,8 +599,11 @@ export default function RemindersSection({
             <ul className="mt-2 space-y-1.5">
               {rows.map((item) => {
                 const caption = captionFor(item, bucket);
+                const linked = Boolean(item.eventKey);
+                const picking = linkingId === item.id;
                 return (
-                  <li key={item.id} className="group flex items-start gap-2">
+                  <li key={item.id} className="group">
+                  <div className="flex items-start gap-2">
                     <input
                       type="checkbox"
                       checked={item.done}
@@ -396,10 +622,41 @@ export default function RemindersSection({
                       {item.title}
                     </span>
                     {caption && (
-                      <span className="shrink-0 truncate text-[11px] text-ink-ghost">
+                      <span
+                        className="min-w-0 shrink truncate text-[11px] text-ink-ghost"
+                        title={linked ? `Linked to ${item.eventSummary}` : undefined}
+                      >
+                        {linked && (
+                          <span aria-hidden className="mr-1">
+                            ◷
+                          </span>
+                        )}
                         {caption}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      disabled={busy.has(item.id)}
+                      onClick={() => {
+                        if (linked) {
+                          setLink(item, null);
+                        } else {
+                          setLinkingId(picking ? null : item.id);
+                          ensureEvents();
+                        }
+                      }}
+                      aria-label={
+                        linked
+                          ? `Unlink "${item.title}" from ${item.eventSummary}`
+                          : `Link "${item.title}" to an event`
+                      }
+                      aria-expanded={linked ? undefined : picking}
+                      className={`shrink-0 text-xs text-neutral-300 transition-opacity hover:text-neutral-600 focus:opacity-100 ${
+                        picking ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
+                      {linked ? "Unlink" : "Link event"}
+                    </button>
                     <button
                       type="button"
                       onClick={() => remove(item)}
@@ -408,6 +665,34 @@ export default function RemindersSection({
                     >
                       Remove
                     </button>
+                  </div>
+                  {picking && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-6">
+                      <EventPicker
+                        state={eventsState}
+                        value=""
+                        onChange={(key) => {
+                          const event = findEvent(key);
+                          if (event) setLink(item, event);
+                        }}
+                        onRetry={loadEvents}
+                        label={`Event to link "${item.title}" to`}
+                        autoFocus
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setLinkingId(null)}
+                        className="text-xs text-ink-ghost hover:text-ink"
+                      >
+                        Cancel
+                      </button>
+                      {item.dueAt && (
+                        <span className="text-[11px] text-ink-ghost">
+                          It&apos;ll be due when the event is.
+                        </span>
+                      )}
+                    </div>
+                  )}
                   </li>
                 );
               })}

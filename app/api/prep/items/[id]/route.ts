@@ -2,13 +2,16 @@ import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { deletePrepItem, updatePrepItem } from "@/lib/prep";
 import { errorMessage } from "@/lib/supabase";
+import { parseEventField, type LinkableEvent } from "@/lib/event-link";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 type Context = { params: Promise<{ id: string }> };
 
-// Tick an item off, rename it, or move its due date. Both write paths
+// Tick an item off, rename it, move its due date, or link it to a
+// calendar event (`event: { key, summary, start }`, or `event: null` to
+// unlink). Both write paths
 // in lib/prep filter on
 // the Clerk user id as well as the row id — an id guessed from another
 // account matches nothing rather than updating it.
@@ -24,9 +27,15 @@ export async function PATCH(request: NextRequest, context: Context) {
       done?: unknown;
       title?: unknown;
       dueAt?: unknown;
+      event?: unknown;
     };
 
-    const patch: { done?: boolean; title?: string; dueAt?: string | null } = {};
+    const patch: {
+      done?: boolean;
+      title?: string;
+      dueAt?: string | null;
+      event?: LinkableEvent | null;
+    } = {};
     if (typeof body.done === "boolean") patch.done = body.done;
     if (typeof body.title === "string" && body.title.trim()) {
       patch.title = body.title.trim();
@@ -46,6 +55,25 @@ export async function PATCH(request: NextRequest, context: Context) {
         );
       }
       patch.dueAt = due.toISOString();
+    }
+
+    // The event's title and start are taken from the client, the same
+    // trust the add-prep route already extends: the user is picking from
+    // a list of their own events that's on screen, and re-fetching two
+    // calendar APIs to confirm a caption isn't worth the wait. The key is
+    // only ever matched against this user's own rows.
+    const event = parseEventField(body.event);
+    if (event === "invalid") {
+      return NextResponse.json(
+        { error: "That event is missing a key or a start time" },
+        { status: 400 }
+      );
+    }
+    if (event !== undefined) {
+      patch.event = event;
+      // Linking means "due when the event is" — a date in the same patch
+      // would contradict that, so the link wins.
+      delete patch.dueAt;
     }
 
     if (!Object.keys(patch).length) {

@@ -23,6 +23,8 @@ type EmailThread = {
   threadId: string;
   subject: string;
   messages: ThreadMessage[];
+  // Outlook's own link to the message; absent for Gmail.
+  webUrl?: string;
 };
 
 type State =
@@ -183,14 +185,27 @@ export default function EmailBody({ messageId }: { messageId: string }) {
           />
         ))}
       </div>
-      <a
-        href={`https://mail.google.com/mail/u/0/#inbox/${thread.threadId}`}
-        target="_blank"
-        rel="noreferrer"
-        className="mt-3 inline-block text-[12px] font-medium text-ink-ghost underline-offset-2 hover:underline"
-      >
-        Open in Gmail
-      </a>
+      {thread.threadId.startsWith("ol:") ? (
+        thread.webUrl && (
+          <a
+            href={thread.webUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="mt-3 inline-block text-[12px] font-medium text-ink-ghost underline-offset-2 hover:underline"
+          >
+            Open in Outlook
+          </a>
+        )
+      ) : (
+        <a
+          href={`https://mail.google.com/mail/u/0/#inbox/${thread.threadId}`}
+          target="_blank"
+          rel="noreferrer"
+          className="mt-3 inline-block text-[12px] font-medium text-ink-ghost underline-offset-2 hover:underline"
+        >
+          Open in Gmail
+        </a>
+      )}
     </div>
   );
 }

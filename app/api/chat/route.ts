@@ -3,12 +3,16 @@ import { auth } from "@clerk/nextjs/server";
 import {
   getAuthorizedClientForUser,
   googleFailureResponse,
+  isGoogleAuthFailure,
 } from "@/lib/google";
-import { fetchRecentMessages } from "@/lib/gmail";
+import { isMicrosoftAuthFailure, microsoftFailureResponse } from "@/lib/microsoft";
+import { gatherMail, unavailableMailboxes } from "@/lib/mail/sources";
+import { MAILBOX_LABEL, type MailProvider } from "@/lib/mail/types";
 import { gatherEvents } from "@/lib/calendar-sources";
 import { listPrepItems, type PrepItem } from "@/lib/prep";
 import type { EventSummary } from "@/lib/events";
 import { getAnthropicClient, CHAT_MODEL } from "@/lib/anthropic";
+import { trackUsage } from "@/lib/usage";
 import { CHAT_TOOLS, runChatTool } from "@/lib/chat-tools";
 import type { ActionRecord } from "@/lib/actions";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -208,6 +212,28 @@ export async function POST(req: NextRequest) {
   // matters today?" generically while the brief directly above it names
   // the user's people — two answers from the same data, and the thinner
   // one looks like the app forgot who it was talking to.
+  //
+  // Started together with the Google client and memory recall rather
+  // than one after another — none of the three depends on the others,
+  // and in sequence they were three Supabase round-trips before the
+  // first byte went to Gmail.
+  const lastUserMessage =
+    [...history].reverse().find((m) => m.role === "user")?.content ?? "";
+  const rememberedWork = recallFacts(userId, lastUserMessage).catch((err) => {
+    console.error("Chat: memory unavailable", errorMessage(err));
+    return [] as Awaited<ReturnType<typeof recallFacts>>;
+  });
+  // The Google client is for Google Calendar (and opened again by the
+  // mail layer for Gmail). A user without Google — Outlook only — still
+  // gets an assistant, so its absence or failure is not fatal here.
+  let googleAuthError: unknown = null;
+  const clientWork = getAuthorizedClientForUser(userId).catch((err) => {
+    if (isGoogleAuthFailure(err)) googleAuthError = err;
+    return null;
+  });
+  const mailWork = gatherMail(userId, MESSAGE_LIMIT);
+  mailWork.catch(() => {});
+
   let profile: UserProfileRow | null = null;
   try {
     profile = await getProfile(userId);
@@ -223,45 +249,73 @@ export async function POST(req: NextRequest) {
     snippet: string;
     date: string;
     unread: boolean;
+    mailbox?: string;
   }[] = [];
   let events: EventSummary[] = [];
+  let mailboxesUnavailable: string[] = [];
   let prep: Record<string, PrepItem[]> = {};
   let calendarUnavailable = false;
   let calendarTruncated = false;
   // Held beyond the fetch block because the tool layer needs it too — an
   // authorized client is the one thing every action has in common.
   let client: Awaited<ReturnType<typeof getAuthorizedClientForUser>> = null;
+  let mailboxes: MailProvider[] = [];
 
   try {
-    client = await getAuthorizedClientForUser(userId);
-    if (!client) {
+    const [opened, mail] = await Promise.all([clientWork, mailWork]);
+    client = opened;
+    mailboxes = mail.mailboxes;
+
+    // Nothing to talk about: no mailbox answered and there's no Google
+    // connection. A dead grant is a reconnect, not "not connected".
+    if (!client && !mailboxes.length) {
+      const errors = Object.entries(mail.errors);
+      const msAuth = errors.find(([, e]) => isMicrosoftAuthFailure(e));
+      if (googleAuthError || errors.some(([, e]) => isGoogleAuthFailure(e))) {
+        const { body, status } = googleFailureResponse(
+          googleAuthError ?? errors.find(([, e]) => isGoogleAuthFailure(e))?.[1],
+          "Failed to load your mail and calendar"
+        );
+        return NextResponse.json(body, { status });
+      }
+      if (msAuth) {
+        const { body, status } = microsoftFailureResponse(msAuth[1], "Failed to load your mail and calendar");
+        return NextResponse.json(body, { status });
+      }
+      if (errors.length) throw errors[0][1];
       return NextResponse.json(
         { error: "Google not connected", code: "not_connected" },
         { status: 400 }
       );
     }
+    mailboxesUnavailable = unavailableMailboxes(mail.status).map((p) => MAILBOX_LABEL[p]);
+    const twoMailboxes = mailboxes.length > 1;
 
     // An account connected before the Calendar scope existed should still
     // be able to ask questions about its mail, so an unreachable calendar
     // degrades the answer rather than failing the request. gatherEvents
     // merges Google and Apple, so questions about the week cover both.
     const [messagesResult, eventsResult] = await Promise.allSettled([
-      fetchRecentMessages(client, MESSAGE_LIMIT),
-      gatherEvents(userId, CALENDAR_DAYS),
+      Promise.resolve(mail.messages),
+      // The profile is already in hand; passing its zone saves
+      // gatherEvents reading it a second time.
+      gatherEvents(userId, CALENDAR_DAYS, undefined, {
+        timeZone: profile?.timezone ?? null,
+      }),
     ]);
 
     if (messagesResult.status === "rejected") throw messagesResult.reason;
 
     if (eventsResult.status === "fulfilled") {
-      const { events: gathered, google, apple, truncated } = eventsResult.value;
+      const { events: gathered, google, apple, microsoft, truncated } = eventsResult.value;
       events = gathered;
       calendarTruncated = truncated;
       // Only "unavailable" when neither service came through — one
       // working source still answers most questions.
-      calendarUnavailable = google !== "ok" && apple !== "ok";
+      calendarUnavailable = google !== "ok" && apple !== "ok" && microsoft !== "ok";
       if (calendarUnavailable) {
         console.error(
-          `Chat: calendar unavailable (google: ${google}, apple: ${apple})`
+          `Chat: calendar unavailable (google: ${google}, apple: ${apple}, microsoft: ${microsoft})`
         );
       }
 
@@ -295,6 +349,7 @@ export async function POST(req: NextRequest) {
       snippet: m.snippet.slice(0, SNIPPET_CHARS),
       date: m.date,
       unread: m.unread,
+      ...(twoMailboxes ? { mailbox: MAILBOX_LABEL[m.provider ?? "google"] } : {}),
     }));
   } catch (err: unknown) {
     console.error("Chat data fetch failed", errorMessage(err));
@@ -315,7 +370,7 @@ export async function POST(req: NextRequest) {
   // above returns early when there's no client, but TypeScript can't see
   // that through a reassignable binding.
   const authorized = client;
-  if (!authorized) {
+  if (!authorized && !mailboxes.length) {
     return NextResponse.json(
       { error: "Google not connected", code: "not_connected" },
       { status: 400 }
@@ -335,9 +390,7 @@ export async function POST(req: NextRequest) {
     // Chat reads memory but never writes it. Extraction lives in the
     // brief, which sees the whole day once; a chat turn sees a slice and
     // would learn the same fact from three different angles, three times.
-    const lastUserMessage =
-      [...history].reverse().find((m) => m.role === "user")?.content ?? "";
-    const remembered = await recallFacts(userId, lastUserMessage);
+    const remembered = await rememberedWork;
 
     const systemPrompt = [
       SYSTEM_PROMPT +
@@ -361,6 +414,13 @@ export async function POST(req: NextRequest) {
             2
           )}`,
       "",
+      // Only when they apply, so a Gmail-only prompt is unchanged.
+      ...(mailboxes.length > 1
+        ? ["The user has two inboxes, Gmail and Outlook; each email says which (`mailbox`)."]
+        : []),
+      ...(mailboxesUnavailable.length
+        ? [`${mailboxesUnavailable.join(" and ")} mail couldn't be read just now — say so if asked about it.`]
+        : []),
       `Recent email:\n${JSON.stringify(emails, null, 2)}`,
     ].join("\n");
 
@@ -378,6 +438,13 @@ export async function POST(req: NextRequest) {
 
     const performed: ActionRecord[] = [];
     let content = "";
+    // One id for every model call this message makes, so usage counts
+    // messages rather than passes.
+    const usageTag = {
+      userId,
+      feature: "chat" as const,
+      requestId: crypto.randomUUID(),
+    };
 
     for (let pass = 0; pass <= MAX_TOOL_PASSES; pass += 1) {
       // On the final pass tool use is switched off, which forces an
@@ -405,6 +472,7 @@ export async function POST(req: NextRequest) {
         ...(lastPass ? { tool_choice: { type: "none" as const } } : {}),
         messages: conversation,
       });
+      trackUsage(usageTag, CHAT_MODEL, response.usage);
 
       const text = response.content
         .filter((block) => block.type === "text")
@@ -431,10 +499,11 @@ export async function POST(req: NextRequest) {
         const outcome = await runChatTool(
           use.name,
           (use.input ?? {}) as Record<string, unknown>,
-          { userId, client: authorized, profile },
+          { userId, client: authorized, profile, mailboxes },
           visibleIds
         );
         if (outcome.action) performed.push(outcome.action);
+        if (outcome.moreActions?.length) performed.push(...outcome.moreActions);
         results.push({
           type: "tool_result",
           tool_use_id: use.id,

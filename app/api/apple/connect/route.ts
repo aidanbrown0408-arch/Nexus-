@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { invalidateUserData } from "@/lib/ttl-cache";
 import { auth } from "@clerk/nextjs/server";
 import {
   AppleAuthError,
@@ -105,6 +106,7 @@ export async function POST(request: Request) {
     });
 
     await saveAppleCredentials(userId, { appleId, appPassword });
+    invalidateUserData(userId);
 
     return NextResponse.json({ ok: true, appleId, calendarCount });
   } catch (err: unknown) {

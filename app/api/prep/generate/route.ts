@@ -1,8 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { gatherEvents } from "@/lib/calendar-sources";
-import { getAuthorizedClientForUser } from "@/lib/google";
-import { fetchRecentMessages } from "@/lib/gmail";
+import { gatherMail } from "@/lib/mail/sources";
 import { findRelatedEmails, generatePrepItems } from "@/lib/prep";
 import { errorMessage } from "@/lib/supabase";
 import { allowRequest, rateLimitedResponse } from "@/lib/rate-limit";
@@ -64,11 +63,9 @@ export async function POST(request: NextRequest) {
     // alone is still worth having, so a Gmail failure doesn't fail this.
     let relatedEmails: ReturnType<typeof findRelatedEmails> = [];
     try {
-      const client = await getAuthorizedClientForUser(userId);
-      if (client) {
-        const messages = await fetchRecentMessages(client, MESSAGE_LIMIT);
-        relatedEmails = findRelatedEmails(event, messages);
-      }
+      // Every connected mailbox: the deck might have come to Outlook.
+      const mail = await gatherMail(userId, MESSAGE_LIMIT);
+      relatedEmails = findRelatedEmails(event, mail.messages);
     } catch (err) {
       console.error("Prep: related mail unavailable", errorMessage(err));
     }

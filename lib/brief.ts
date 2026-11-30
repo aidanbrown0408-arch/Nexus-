@@ -1,11 +1,21 @@
 import {
-  getAuthorizedClientForUser,
   isGoogleAuthFailure,
 } from "@/lib/google";
-import { fetchRecentMessages } from "@/lib/gmail";
+import { isMicrosoftAuthFailure } from "@/lib/microsoft";
+import { gatherMail, unavailableMailboxes } from "@/lib/mail/sources";
+import { MAILBOX_LABEL } from "@/lib/mail/types";
 import { gatherEvents } from "@/lib/calendar-sources";
+import { buildSourceIndex, linkPriorities, type SourceKind } from "./brief-links";
 import { listPrepItems } from "@/lib/prep";
 import type { EventSummary } from "@/lib/events";
+import {
+  FOUNDER_PROMPT,
+  FOUNDER_SCHEMA,
+  resolveFounderSections,
+  type MoneyItem,
+  type PromiseItem,
+  type WaitingItem,
+} from "@/lib/founder";
 import { generateStructured, BRIEF_MODEL } from "@/lib/anthropic";
 import { errorMessage } from "@/lib/supabase";
 import { dayKey, nowLines, resolveTimezone } from "@/lib/clock";
@@ -55,6 +65,10 @@ export type Priority = {
   reason: string;
   source: "email" | "calendar" | "both";
   sourceId?: string;
+  // Set only when sourceId was checked against the real mail and events
+  // (lib/brief-links.ts). The brief's Reply / Prep buttons key off this,
+  // so an unverified id never gets a button.
+  sourceKind?: SourceKind;
 };
 
 // No editorial "take" field — Claude's title and URL are guaranteed real
@@ -75,12 +89,20 @@ export type Brief = {
   greeting: string;
   headline: string;
   priorities: Priority[];
+  // Founder sections (lib/founder.ts). Optional so briefs cached before
+  // they existed still read.
+  waitingOnYou?: WaitingItem[];
+  moneyMoves?: MoneyItem[];
+  promises?: PromiseItem[];
   scheduleNote: string;
   calendarUnavailable?: boolean;
   // Same idea as calendarUnavailable: unread mail couldn't be fetched
   // (typically an expired/revoked Google token), so the brief was built
   // from calendar alone rather than failing outright.
   mailUnavailable?: boolean;
+  // With two mailboxes connected, the one(s) that couldn't be read this
+  // morning ("Outlook"), while the other still made it into the brief.
+  mailboxesUnavailable?: string[];
   newsHighlights?: NewsHighlight[];
   // A written read on markets and world events. Unlike the headlines and
   // the quote tiles — which are passed through verbatim precisely so
@@ -148,7 +170,8 @@ const SYSTEM_PROMPT =
   "only true today is not a fact worth keeping, and neither is one you " +
   "were already told about them. Every note cites the message id or " +
   "event key it came from, and a note citing anything else is thrown " +
-  "away.";
+  "away. " +
+  FOUNDER_PROMPT;
 
 // How many headlines the brief can carry. Referenced by the tool schema
 // and by the resolver, so the two can't drift apart.
@@ -206,6 +229,7 @@ export function buildBriefTool(newsCount: number) {
             required: ["title", "reason", "source"],
           },
         },
+        ...FOUNDER_SCHEMA,
         scheduleNote: {
           type: "string",
           description: "One line on the shape of the day.",
@@ -306,6 +330,9 @@ export function buildBriefTool(newsCount: number) {
         "greeting",
         "headline",
         "priorities",
+        "waitingOnYou",
+        "moneyMoves",
+        "promises",
         "scheduleNote",
         "facts",
         // Only when there are articles to choose from — buildBriefTool's
@@ -447,6 +474,7 @@ function isDegraded(brief: Brief): boolean {
   return Boolean(
     brief.calendarUnavailable ||
       brief.mailUnavailable ||
+      brief.mailboxesUnavailable?.length ||
       brief.newsUnavailable ||
       brief.marketsUnavailable
   );
@@ -509,8 +537,13 @@ export async function generateBrief(
     subject: string;
     snippet: string;
     date: string;
+    // Only when two mailboxes are connected: "Gmail" / "Outlook", so the
+    // brief can say which inbox something is in.
+    mailbox?: string;
   }[] = [];
   let narrowedEvents: EventSummary[] = [];
+  let mailboxesUnavailable: string[] = [];
+  let twoMailboxes = false;
   let calendarUnavailable = false;
   // Mirrors calendarUnavailable: a dead Gmail token shouldn't take the
   // whole brief down when calendar alone is still enough to be useful.
@@ -567,89 +600,71 @@ export async function generateBrief(
     }
   }
 
-  // News is independent of the Google/Supabase fetches below — it doesn't
-  // need Gmail or Calendar to be connected, so it gets its own try/catch
-  // rather than living inside (or being able to fail) the mail/calendar
-  // block. An empty array here just means the news section doesn't show;
-  // it's never the reason the whole brief fails.
-  let narrowedArticles: NewsArticle[] = [];
-  let markets: MarketSnapshot | null = null;
-  let newsUnavailable: Brief["newsUnavailable"];
-  let marketsUnavailable: Brief["marketsUnavailable"];
-  const categories = newsSelections(profile) as NewsCategory[];
-  if (!categories.length) {
-    console.log(
-      `[news] no categories selected (stored value: ${JSON.stringify(
-        profile?.news_preferences ?? null
-      )})`
-    );
-  }
-  if (categories.length) {
-    // Markets only for someone who asked for financial news, and only
-    // when there's a key for it. News itself needs neither — RSS has no
-    // key and no quota.
-    const wantsMarkets = categories.includes("financial");
-    if (wantsMarkets && !isMarketsConfigured()) {
-      marketsUnavailable = "not_configured";
-      console.error("Brief: markets requested but TWELVE_DATA_API_KEY is not set");
+  // News doesn't need Gmail or Calendar to be connected, so it lives
+  // outside the mail/calendar block and can't fail it.
+  //
+  // News and markets are started here but not awaited until mail and
+  // calendar are in: neither depends on the other, and run one after the
+  // other they made a fresh brief wait on RSS feeds *then* Gmail *then*
+  // Calendar. Run together it waits only on the slowest.
+  const newsWork = gatherNewsAndMarkets(profile);
+
+  // Memory too — it's only needed for the model call, but nothing stops
+  // it loading alongside everything else.
+  const factsWork: Promise<Fact[]> = listFacts(userId).then(
+    (facts) => liveFacts(facts),
+    (err) => {
+      console.error("Brief: memory unavailable", errorMessage(err));
+      return [];
     }
-
-    try {
-      const [news, snapshot] = await Promise.all([
-        fetchNewsHighlights(categories, profile?.sector ?? null),
-        wantsMarkets && isMarketsConfigured()
-          ? fetchMarketSnapshot(profile?.timezone ?? null)
-          : Promise.resolve(null),
-      ]);
-      narrowedArticles = news.articles;
-      markets = snapshot;
-
-      // "Nobody answered" is a failure worth telling the user about.
-      // "Everyone answered and nothing was published" is not, and an
-      // empty-list check couldn't tell them apart.
-      if (news.feedsTried > 0 && news.feedsSucceeded === 0) {
-        newsUnavailable = "fetch_failed";
-      }
-      if (wantsMarkets && isMarketsConfigured() && !snapshot) {
-        marketsUnavailable = "fetch_failed";
-      }
-
-      console.log(
-        `[news] ${news.articles.length} headlines from ` +
-          `${news.feedsSucceeded}/${news.feedsTried} feeds` +
-          (wantsMarkets
-            ? `, markets: ${snapshot ? `${snapshot.quotes.length} quotes` : "unavailable"}`
-            : "")
-      );
-    } catch (err) {
-      newsUnavailable = "fetch_failed";
-      console.error("Brief: news unavailable", errorMessage(err));
-    }
-  }
+  );
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
-      return {
-        ok: false,
-        error: "Google not connected",
-        code: "not_connected",
-        status: 400,
-      };
-    }
-
-    // Calendar is optional here in a way it isn't on its own route: a
-    // brief built from email alone is still worth reading, so a calendar
-    // that can't be reached gets flagged rather than failing the request.
-    // gatherEvents pulls Google and Apple together — the brief sees one
-    // list and never learns there are two services behind it.
-    const [messagesResult, eventsResult] = await Promise.allSettled([
-      fetchRecentMessages(client, MESSAGE_FETCH_LIMIT),
+    // Every connected mailbox, read together with the calendars. Mail is
+    // needed for a brief at all — a user with no mailbox connected gets
+    // "not connected", exactly as a Google-less user always did.
+    const [mailResult, eventsResult] = await Promise.allSettled([
+      gatherMail(userId, MESSAGE_FETCH_LIMIT),
       // The zone is already resolved above; passing it saves
       // gatherEvents a second profile read and keeps the window's
       // midnight and this brief's "today" in agreement.
       gatherEvents(userId, CALENDAR_DAYS, undefined, { timeZone }),
     ]);
+    if (mailResult.status === "rejected") throw mailResult.reason;
+    const mail = mailResult.value;
+
+    if (!mail.mailboxes.length) {
+      // A dead grant is a reconnect, not a degraded brief — the same
+      // answer Gmail always gave, now in whichever mailbox's words.
+      for (const [provider, error] of Object.entries(mail.errors)) {
+        if (isGoogleAuthFailure(error) || isMicrosoftAuthFailure(error)) {
+          return {
+            ok: false,
+            error:
+              provider === "microsoft"
+                ? "Your Microsoft connection has expired — reconnect to restore access."
+                : "Your Google connection has expired — reconnect to restore access.",
+            code: "reauth_required",
+            status: 401,
+          };
+        }
+      }
+      if (!Object.keys(mail.errors).length) {
+        return {
+          ok: false,
+          error: "Google not connected",
+          code: "not_connected",
+          status: 400,
+        };
+      }
+    }
+    twoMailboxes = mail.mailboxes.length > 1;
+    if (mail.mailboxes.length) {
+      mailboxesUnavailable = unavailableMailboxes(mail.status).map((p) => MAILBOX_LABEL[p]);
+    }
+    const messagesResult: PromiseSettledResult<typeof mail.messages> = mail.mailboxes.length
+      ? { status: "fulfilled", value: mail.messages }
+      : { status: "rejected", reason: Object.values(mail.errors)[0] };
 
     // Mail is optional here the same way calendar is: a brief built
     // from calendar alone (or neither) is still worth showing, so a
@@ -660,7 +675,7 @@ export async function generateBrief(
     }
 
     if (eventsResult.status === "fulfilled") {
-      const { events, google, apple } = eventsResult.value;
+      const { events, google, apple, microsoft } = eventsResult.value;
       narrowedEvents = events.filter((event) =>
         isTodayOrTomorrow(event, timeZone)
       );
@@ -688,10 +703,10 @@ export async function generateBrief(
       // Only claim the calendar is unavailable when no service came
       // through. One source failing while the other works means the
       // brief is thinner than it should be, not blind.
-      calendarUnavailable = google !== "ok" && apple !== "ok";
+      calendarUnavailable = google !== "ok" && apple !== "ok" && microsoft !== "ok";
       if (calendarUnavailable) {
         console.error(
-          `Brief: calendar unavailable (google: ${google}, apple: ${apple})`
+          `Brief: calendar unavailable (google: ${google}, apple: ${apple}, microsoft: ${microsoft})`
         );
       }
     } else {
@@ -713,6 +728,7 @@ export async function generateBrief(
           subject: m.subject,
           snippet: m.snippet.slice(0, SNIPPET_CHARS),
           date: m.date,
+          ...(twoMailboxes ? { mailbox: MAILBOX_LABEL[m.provider ?? "google"] } : {}),
         }));
     }
   } catch (err: unknown) {
@@ -735,6 +751,13 @@ export async function generateBrief(
       status: 500,
     };
   }
+
+  const {
+    articles: narrowedArticles,
+    markets,
+    newsUnavailable,
+    marketsUnavailable,
+  } = await newsWork;
 
   // Nothing to summarize — say so rather than paying for a call that would
   // have to invent something. News alone still earns a real Claude call:
@@ -779,12 +802,7 @@ export async function generateBrief(
   // the selection below decides what's worth spending context on today,
   // while the full set is what stops the model re-learning the same fact
   // every morning. Both come from one query.
-  let knownFacts: Fact[] = [];
-  try {
-    knownFacts = liveFacts(await listFacts(userId));
-  } catch (err) {
-    console.error("Brief: memory unavailable", errorMessage(err));
-  }
+  const knownFacts = await factsWork;
 
   // Everything today is about, as one bag of words for the keyword match.
   const memoryContext = [
@@ -811,6 +829,7 @@ export async function generateBrief(
   // should be able to say "retry" rather than "something broke".
   try {
     const output = await generateStructured({
+      usage: { userId, feature: "brief" },
       model: BRIEF_MODEL,
       // Covers thinking as well as the brief on Sonnet 5.5.
       max_tokens: 8192,
@@ -844,7 +863,15 @@ export async function generateBrief(
                 "",
                 mailUnavailable
                   ? "Email data is unavailable — write the brief from calendar alone and do not refer to unread mail."
-                  : `Unread email:\n${JSON.stringify(narrowedEmails, null, 2)}`,
+                  : (twoMailboxes
+                      ? "The user has two inboxes; each email says which (`mailbox`). " +
+                        "Mention it only where it helps them find the message.\n"
+                      : "") +
+                    (mailboxesUnavailable.length
+                      ? `${mailboxesUnavailable.join(" and ")} mail couldn't be read this morning — ` +
+                        "write from the mail below and don't imply that inbox is empty.\n"
+                      : "") +
+                    `Unread email:\n${JSON.stringify(narrowedEmails, null, 2)}`,
                 "",
                 narrowedArticles.length
                   ? `News articles. Pick newsHighlights titles from this ` +
@@ -945,13 +972,31 @@ export async function generateBrief(
     // right cadence for a sweep — and nobody waits on it.
     void pruneExpiredFacts(userId);
 
+    // Same rule as the news: rebuilt from what was really fetched, so a
+    // sender, date or amount can't be misstated.
+    const founder = resolveFounderSections(
+      output as Record<string, unknown>,
+      narrowedEmails,
+      narrowedEvents.map((event) => event.key)
+    );
+
     const brief: Brief = {
       greeting: output.greeting,
       headline: output.headline,
-      priorities: output.priorities.slice(0, 5),
+      priorities: linkPriorities(
+        output.priorities.slice(0, 5),
+        buildSourceIndex(
+          narrowedEmails.map((email) => email.id),
+          narrowedEvents
+        )
+      ),
+      ...(founder.waitingOnYou.length ? { waitingOnYou: founder.waitingOnYou } : {}),
+      ...(founder.moneyMoves.length ? { moneyMoves: founder.moneyMoves } : {}),
+      ...(founder.promises.length ? { promises: founder.promises } : {}),
       scheduleNote: output.scheduleNote,
       ...(calendarUnavailable ? { calendarUnavailable: true } : {}),
       ...(mailUnavailable ? { mailUnavailable: true } : {}),
+      ...(mailboxesUnavailable.length ? { mailboxesUnavailable } : {}),
       ...(newsHighlights.length ? { newsHighlights } : {}),
       ...(situation ? { situation } : {}),
       ...(newsUnavailable ? { newsUnavailable } : {}),
@@ -969,4 +1014,76 @@ export async function generateBrief(
       status: 503,
     };
   }
+}
+
+// The news and market half of a fresh brief. Never throws: an empty
+// result just means those sections don't show — never the reason the
+// whole brief fails.
+async function gatherNewsAndMarkets(profile: UserProfileRow | null): Promise<{
+  articles: NewsArticle[];
+  markets: MarketSnapshot | null;
+  newsUnavailable: Brief["newsUnavailable"];
+  marketsUnavailable: Brief["marketsUnavailable"];
+}> {
+  let narrowedArticles: NewsArticle[] = [];
+  let markets: MarketSnapshot | null = null;
+  let newsUnavailable: Brief["newsUnavailable"];
+  let marketsUnavailable: Brief["marketsUnavailable"];
+  const categories = newsSelections(profile) as NewsCategory[];
+  if (!categories.length) {
+    console.log(
+      `[news] no categories selected (stored value: ${JSON.stringify(
+        profile?.news_preferences ?? null
+      )})`
+    );
+  }
+  if (categories.length) {
+    // Markets only for someone who asked for financial news, and only
+    // when there's a key for it. News itself needs neither — RSS has no
+    // key and no quota.
+    const wantsMarkets = categories.includes("financial");
+    if (wantsMarkets && !isMarketsConfigured()) {
+      marketsUnavailable = "not_configured";
+      console.error("Brief: markets requested but TWELVE_DATA_API_KEY is not set");
+    }
+
+    try {
+      const [news, snapshot] = await Promise.all([
+        fetchNewsHighlights(categories, profile?.sector ?? null),
+        wantsMarkets && isMarketsConfigured()
+          ? fetchMarketSnapshot(profile?.timezone ?? null)
+          : Promise.resolve(null),
+      ]);
+      narrowedArticles = news.articles;
+      markets = snapshot;
+
+      // "Nobody answered" is a failure worth telling the user about.
+      // "Everyone answered and nothing was published" is not, and an
+      // empty-list check couldn't tell them apart.
+      if (news.feedsTried > 0 && news.feedsSucceeded === 0) {
+        newsUnavailable = "fetch_failed";
+      }
+      if (wantsMarkets && isMarketsConfigured() && !snapshot) {
+        marketsUnavailable = "fetch_failed";
+      }
+
+      console.log(
+        `[news] ${news.articles.length} headlines from ` +
+          `${news.feedsSucceeded}/${news.feedsTried} feeds` +
+          (wantsMarkets
+            ? `, markets: ${snapshot ? `${snapshot.quotes.length} quotes` : "unavailable"}`
+            : "")
+      );
+    } catch (err) {
+      newsUnavailable = "fetch_failed";
+      console.error("Brief: news unavailable", errorMessage(err));
+    }
+  }
+
+  return {
+    articles: narrowedArticles,
+    markets,
+    newsUnavailable,
+    marketsUnavailable,
+  };
 }

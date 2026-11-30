@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { EventSummary } from "@/lib/events";
-import type { CalendarColor } from "./calendarColors";
+import { sourceName, type CalendarColor } from "./calendarColors";
 import type { PrepItem } from "@/lib/prep";
 import { allDaySpan, shiftDayKey, toLocalDateInput } from "@/lib/event-days";
 
@@ -136,17 +136,29 @@ export default function EventRow({
   // Apple events need both the calendar's collection URL (also carried
   // in calendarId — see lib/events.ts) and the event's own CalDAV object
   // URL, since that's what a delete or an update is addressed to.
+  // Outlook events are addressed like Google's: id + calendar.
   const writable =
-    event.source === "google"
+    event.source === "google" || event.source === "microsoft"
       ? Boolean(event.calendarId) && event.canWrite !== false
       : Boolean(event.calendarId && event.objectUrl);
+
+  // Outlook emails a meeting's guests whenever its organizer changes or
+  // deletes it, and there's no switch to stop it (see lib/outlook.ts).
+  // The dialogs below say so instead of offering a quiet option.
+  const outlookNotifies = event.source === "microsoft" && event.guestsAlwaysNotified === true;
+  // A guest on someone else's Outlook meeting: Nexus can remove it from
+  // their calendar, but not move it for everyone.
+  const outlookGuest =
+    event.source === "microsoft" && !event.guestsAlwaysNotified && event.attendeeCount > 0;
+  // Google and Outlook can both take one occurrence or the whole series.
+  const seriesChoice = event.source === "google" || event.source === "microsoft";
 
   // Offered on a calendar this account only reads, Edit and Delete are
   // buttons that cannot succeed — Google answers with a bare 403. Say
   // why they're absent rather than leaving a silent gap where the
   // controls are on every other row.
   const readOnlyCalendar =
-    event.source === "google" &&
+    (event.source === "google" || event.source === "microsoft") &&
     Boolean(event.calendarId) &&
     event.canWrite === false;
 
@@ -195,6 +207,9 @@ export default function EventRow({
         calendarId: event.calendarId,
       };
       if (event.source === "apple") body.objectUrl = event.objectUrl;
+      // The notice above the Save button said Outlook will email the
+      // guests; saving after reading it is the acknowledgement.
+      if (outlookNotifies) body.acknowledgeNotify = true;
 
       const res = await fetch(
         `/api/calendar/events/${encodeURIComponent(event.id)}`,
@@ -336,6 +351,7 @@ export default function EventRow({
       if (repeats && event.recurringEventId) {
         params.set("seriesId", event.recurringEventId);
       }
+      if (outlookNotifies) params.set("acknowledgeNotify", "true");
       const res = await fetch(
         `/api/calendar/events/${encodeURIComponent(event.id)}?${params}`,
         { method: "DELETE" }
@@ -383,7 +399,13 @@ export default function EventRow({
       <span
         aria-hidden
         className={`w-[3px] shrink-0 rounded-full ${
-          color ? color.dot : event.source === "apple" ? "bg-amber-700/70" : "bg-accent-600"
+          color
+            ? color.dot
+            : event.source === "apple"
+              ? "bg-amber-700/70"
+              : event.source === "microsoft"
+                ? "bg-sky-600"
+                : "bg-accent-600"
         }`}
       />
       <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -408,8 +430,7 @@ export default function EventRow({
                     }`
                   : null,
                 showCalendarName
-                  ? event.calendarName ??
-                    (event.source === "apple" ? "iCloud" : "Google")
+                  ? event.calendarName ?? sourceName(event.source)
                   : null,
                 repeats ? "Repeats" : null,
               ]
@@ -453,7 +474,7 @@ export default function EventRow({
                     : "Prep"}
             </button>
 
-            {writable && !editing && !confirmingDelete && (
+            {writable && !outlookGuest && !editing && !confirmingDelete && (
               <button
                 type="button"
                 onClick={openEdit}
@@ -478,7 +499,7 @@ export default function EventRow({
                 className="text-[11px] text-ink-wisp"
                 title={`"${
                   event.calendarName ?? "That calendar"
-                }" is shared with you at read-only access, so Google won't accept changes to it from here. Change it wherever it's owned.`}
+                }" is shared with you at read-only access, so ${sourceName(event.source)} won't accept changes to it from here. Change it wherever it's owned.`}
               >
                 Read-only calendar
               </span>
@@ -541,14 +562,37 @@ export default function EventRow({
                 className="mt-2 w-full rounded-xl border border-neutral-300 bg-white px-3 py-1.5 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
 
-              {repeats && (
+              {repeats && event.source !== "microsoft" && (
                 <p className="mt-2 text-xs text-neutral-500">
                   This repeats. Saving changes the whole series — Nexus
                   doesn&apos;t support editing a single occurrence yet.
                 </p>
               )}
 
-              {event.attendeeCount > 0 && (
+              {repeats && event.source === "microsoft" && (
+                <p className="mt-2 text-xs text-neutral-500">
+                  This repeats. Saving changes just this occurrence.
+                </p>
+              )}
+
+              {event.attendeeCount > 0 && outlookNotifies && (
+                <p className="mt-2 text-xs text-amber-800">
+                  Outlook will email {event.attendeeCount}{" "}
+                  {event.attendeeCount === 1 ? "guest" : "guests"} an update
+                  when you save. Outlook doesn&apos;t let Nexus change a
+                  meeting quietly.
+                </p>
+              )}
+
+              {event.attendeeCount > 0 && outlookGuest && (
+                <p className="mt-2 text-xs text-amber-800">
+                  You&apos;re a guest on this meeting, so Outlook won&apos;t
+                  let Nexus change it. Ask the organizer, or change it in
+                  Outlook.
+                </p>
+              )}
+
+              {event.attendeeCount > 0 && event.source !== "microsoft" && (
                 <p className="mt-2 text-xs text-neutral-500">
                   {event.attendeeCount} other{" "}
                   {event.attendeeCount === 1 ? "person is" : "people are"} on
@@ -588,7 +632,7 @@ export default function EventRow({
                 Delete “{event.summary}”?
               </p>
 
-              {repeats && event.source === "google" && (
+              {repeats && seriesChoice && (
                 <div className="mt-2 space-y-1">
                   <label className="flex items-center gap-2 text-xs text-red-900">
                     <input
@@ -627,6 +671,19 @@ export default function EventRow({
                     {event.attendeeCount === 1 ? "person is" : "people are"} on
                     this event.
                   </p>
+                  {outlookNotifies && (
+                    <p className="mt-1 text-xs font-medium text-red-900">
+                      Outlook will email them a cancellation. That
+                      can&apos;t be turned off for Outlook meetings you
+                      organize.
+                    </p>
+                  )}
+                  {outlookGuest && (
+                    <p className="mt-1 text-xs text-red-800">
+                      You&apos;re a guest, so this removes it from your
+                      Outlook calendar only.
+                    </p>
+                  )}
                   {event.source === "google" && (
                     <label className="mt-2 flex items-start gap-2 text-xs text-red-900">
                       <input
@@ -658,9 +715,11 @@ export default function EventRow({
                 >
                   {deleting
                     ? "Deleting…"
-                    : repeats && event.source === "google" && deleteScope === "series"
+                    : repeats && seriesChoice && deleteScope === "series"
                       ? "Delete the series"
-                      : "Delete it"}
+                      : outlookNotifies
+                        ? "Delete and email guests"
+                        : "Delete it"}
                 </button>
                 <button
                   type="button"
@@ -675,7 +734,9 @@ export default function EventRow({
                   Keep it
                 </button>
                 <span className="text-xs text-red-700">
-                  Undo brings it back as a new event.
+                  {outlookNotifies
+                    ? "Undo brings it back as a new event and re-invites the guests."
+                    : "Undo brings it back as a new event."}
                 </span>
               </div>
             </div>
@@ -694,10 +755,14 @@ export default function EventRow({
                 <>
                   {" "}
                   <a
-                    href="/api/google/connect"
+                    href={
+                      event.source === "microsoft"
+                        ? "/api/microsoft/connect"
+                        : "/api/google/connect"
+                    }
                     className="font-semibold underline underline-offset-2"
                   >
-                    Reconnect Google
+                    {event.source === "microsoft" ? "Reconnect Microsoft" : "Reconnect Google"}
                   </a>{" "}
                   — reading your calendar and changing it are separate
                   permissions, and this account only granted the first.

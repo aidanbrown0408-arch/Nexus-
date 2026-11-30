@@ -1,11 +1,17 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { getSupabaseAdmin } from "@/lib/supabase";
-import { GOOGLE_SCOPES, missingScopes } from "@/lib/google";
+import {
+  GOOGLE_SCOPES,
+  GoogleAuthError,
+  getAuthorizedClientForUser,
+  isGoogleAuthFailure,
+  missingScopes,
+} from "@/lib/google";
 
 export const runtime = "nodejs";
 
-export async function GET() {
+export async function GET(request: Request) {
   const { userId } = await auth();
   if (!userId) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -24,8 +30,29 @@ export async function GET() {
     // against what the connection can actually do. Without this the
     // only way to find out a permission was never granted was to try
     // the thing it gates and read the failure.
+    // ?check=1 actually tries the grant instead of just finding a row.
+    // A stored row with a dead refresh token (Google expires them after
+    // 7 days while the app is in Testing) used to read as "connected",
+    // and every card then failed on its own with its own reconnect link.
+    // The dashboard's connection banner asks this once instead.
+    let healthy: boolean | null = null;
+    if (data && new URL(request.url).searchParams.get("check") === "1") {
+      try {
+        await getAuthorizedClientForUser(userId);
+        healthy = true;
+      } catch (err) {
+        if (err instanceof GoogleAuthError || isGoogleAuthFailure(err)) {
+          healthy = false;
+        } else {
+          // Google itself unreachable: not the user's to fix.
+          healthy = null;
+        }
+      }
+    }
+
     return NextResponse.json({
       connected: Boolean(data),
+      healthy,
       granted: data?.scope ? data.scope.split(/\s+/).filter(Boolean) : [],
       missing: data ? missingScopes(data.scope) : GOOGLE_SCOPES,
     });

@@ -128,6 +128,7 @@ function isTriageResult(value: unknown): value is ToolResult {
 }
 
 export async function proposeArchive(
+  userId: string,
   messages: EmailSummary[],
   profile: UserProfileRow | null = null
 ): Promise<TriageResult> {
@@ -159,6 +160,7 @@ export async function proposeArchive(
     : "";
 
   const output = await generateStructured({
+    usage: { userId, feature: "triage" },
     model: TRIAGE_MODEL,
     // Covers thinking as well as the proposals on Sonnet 5.5.
     max_tokens: 8192,

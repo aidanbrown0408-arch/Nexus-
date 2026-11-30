@@ -76,6 +76,96 @@ export function toICalRRule(recurrence: Recurrence): string {
   return `RRULE:${toRRuleBody(recurrence)}`;
 }
 
+// Microsoft Graph doesn't take RRULE. It takes a structured
+// "patternedRecurrence" — a pattern (how often) and a range (from when,
+// until when) — so the same Recurrence is translated here, next to the
+// RRULE builder, rather than in lib/outlook.ts, for the reason at the top
+// of this file: one model, every service.
+//
+// `startDay` is the first occurrence's date (YYYY-MM-DD) in the event's
+// own zone — the range starts there, and a monthly or yearly rule with
+// no explicit day repeats on that day's number, the same as RRULE does
+// by default.
+export type GraphRecurrence = {
+  pattern: {
+    type: "daily" | "weekly" | "absoluteMonthly" | "absoluteYearly";
+    interval: number;
+    daysOfWeek?: string[];
+    dayOfMonth?: number;
+    month?: number;
+    firstDayOfWeek?: string;
+  };
+  range: {
+    type: "noEnd" | "endDate" | "numbered";
+    startDate: string;
+    endDate?: string;
+    numberOfOccurrences?: number;
+    recurrenceTimeZone?: string;
+  };
+};
+
+const GRAPH_DAY: Record<Weekday, string> = {
+  MO: "monday",
+  TU: "tuesday",
+  WE: "wednesday",
+  TH: "thursday",
+  FR: "friday",
+  SA: "saturday",
+  SU: "sunday",
+};
+
+export function toGraphRecurrence(
+  recurrence: Recurrence,
+  startDay: string,
+  timeZone?: string | null
+): GraphRecurrence {
+  const interval = Math.max(1, Math.min(recurrence.interval, MAX_INTERVAL));
+  const [year, month, day] = startDay.split("-").map(Number);
+  // getUTCDay on a UTC-midnight date is the weekday of that calendar
+  // date, independent of the host's zone.
+  const startWeekday = WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+
+  let pattern: GraphRecurrence["pattern"];
+  switch (recurrence.frequency) {
+    case "daily":
+      pattern = { type: "daily", interval };
+      break;
+    case "weekly":
+      pattern = {
+        type: "weekly",
+        interval,
+        daysOfWeek: (recurrence.byDay?.length ? recurrence.byDay : [startWeekday]).map(
+          (d) => GRAPH_DAY[d]
+        ),
+        firstDayOfWeek: "sunday",
+      };
+      break;
+    case "monthly":
+      pattern = { type: "absoluteMonthly", interval, dayOfMonth: day };
+      break;
+    case "yearly":
+      pattern = { type: "absoluteYearly", interval, dayOfMonth: day, month };
+      break;
+  }
+
+  // Same precedence as toRRuleBody: COUNT wins over UNTIL.
+  let range: GraphRecurrence["range"];
+  if (recurrence.count) {
+    range = {
+      type: "numbered",
+      startDate: startDay,
+      numberOfOccurrences: Math.max(1, Math.min(recurrence.count, MAX_COUNT)),
+    };
+  } else if (recurrence.until) {
+    range = { type: "endDate", startDate: startDay, endDate: recurrence.until.slice(0, 10) };
+  } else {
+    range = { type: "noEnd", startDate: startDay };
+  }
+  if (timeZone) range.recurrenceTimeZone = timeZone;
+
+  return { pattern, range };
+}
+
 const DAY_NAMES: Record<Weekday, string> = {
   MO: "Monday",
   TU: "Tuesday",

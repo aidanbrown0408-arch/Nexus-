@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { announceCalendarChange } from "./signals";
 import { speakableText } from "@/lib/speech-text";
 import { useDictation, useSpeaker, type Dictation, type Speaker } from "./useSpeech";
 import type { OrbMode } from "../Orb";
@@ -215,6 +216,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           },
         ]);
         setStatus({ kind: "idle" });
+        // The assistant can create, move or delete events (and file prep);
+        // let the calendar panel catch up now rather than at its next poll.
+        if (body.actions?.length) announceCalendarChange();
       } catch (err) {
         // Drop the unanswered question back into the input so it isn't lost.
         setMessages(previous);
@@ -237,6 +241,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     try {
       const res = await fetch(`/api/actions/${actionId}/undo`, { method: "POST" });
       if (!res.ok) return;
+      announceCalendarChange();
       setMessages((current) =>
         current.map((m) =>
           m.id !== messageId

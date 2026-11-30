@@ -9,13 +9,17 @@
     "lint": "eslint .",
     "test": "tsc -p tsconfig.test.json && node --test tests/*.test.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "voice:samples": "node scripts/voice-samples.mjs"
+    "voice:samples": "node scripts/voice-samples.mjs",
+    "usage": "node scripts/usage-report.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.137.0",
     "@clerk/nextjs": "^7.9.18",
+    "@googleapis/calendar": "^20.2.0",
+    "@googleapis/gmail": "^22.1.0",
+    "@googleapis/people": "^12.0.1",
     "@supabase/supabase-js": "^2.118.0",
-    "googleapis": "^187.0.0",
+    "google-auth-library": "^11.3.4",
     "ical.js": "^2.2.1",
     "next": "^16.4.2",
     "react": "^19.3.1",

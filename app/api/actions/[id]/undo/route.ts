@@ -9,9 +9,10 @@ import {
   readLabelId,
   readMessageIds,
 } from "@/lib/actions";
+import { invalidateUserData } from "@/lib/ttl-cache";
 import { getAuthorizedClientForUser } from "@/lib/google";
-import { deleteDraft, removeLabel, unarchiveMessages } from "@/lib/gmail";
-import { deleteFilter, untrashMessages } from "@/lib/filters";
+import { getMailboxForTarget } from "@/lib/mail/registry";
+import { MAILBOX_LABEL, providerOfTarget } from "@/lib/mail/types";
 import {
   deleteEvent,
   restoreEvent,
@@ -23,6 +24,17 @@ import {
   getAppleCredentials,
   type AppleEventSnapshot,
 } from "@/lib/apple";
+import {
+  getMicrosoftClientForUser,
+  isMicrosoftAuthFailure,
+  microsoftFailureResponse,
+} from "@/lib/microsoft";
+import {
+  deleteOutlookEvent,
+  restorableSnapshot,
+  restoreOutlookEvent,
+  type OutlookEventSnapshot,
+} from "@/lib/outlook";
 import { deletePrepItem } from "@/lib/prep";
 import { errorMessage } from "@/lib/supabase";
 
@@ -37,8 +49,15 @@ type Context = { params: Promise<{ id: string }> };
 // to be worked out here, so adding archive or label later means adding a
 // case below and nothing else. An action whose undo is "none" was never
 // reversible and says so plainly instead of failing halfway.
-export async function POST(_request: NextRequest, context: Context) {
+export async function POST(request: NextRequest, context: Context) {
   const params = await context.params;
+  // Only one option today: acknowledging that restoring an Outlook
+  // meeting will email its guests a new invitation. Every existing caller
+  // posts no body, which reads as "not acknowledged".
+  const options = (await request.json().catch(() => null)) as
+    | { acknowledgeNotify?: unknown }
+    | null;
+  const acknowledgeNotify = options?.acknowledgeNotify === true;
   const { userId } = await auth();
   if (!userId) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -87,7 +106,10 @@ export async function POST(_request: NextRequest, context: Context) {
     // below: any exit that isn't a success hands the claim back, so a
     // reversal that couldn't run stays retryable and the row doesn't sit
     // marked undone.
-    const response = await reverse(action, userId);
+    const response = await reverse(action, userId, { acknowledgeNotify }).finally(() =>
+      // Whatever the reversal touched, the next read should see it.
+      invalidateUserData(userId)
+    );
     if (!response.ok) await releaseUndo(userId, action.id);
     return response;
   } catch (err) {
@@ -102,7 +124,8 @@ export async function POST(_request: NextRequest, context: Context) {
 
 async function reverse(
   action: NonNullable<Awaited<ReturnType<typeof getAction>>>,
-  userId: string
+  userId: string,
+  options: { acknowledgeNotify: boolean }
 ): Promise<NextResponse> {
   {
 
@@ -115,25 +138,11 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        try {
-          await deleteDraft(client, draftId);
-        } catch (err) {
-          // A draft the user already deleted by hand is the outcome we
-          // wanted anyway, so 404 counts as success rather than an error
-          // they can't do anything about.
-          const code =
-            typeof err === "object" && err && "code" in err
-              ? (err as { code: number }).code
-              : null;
-          if (code !== 404) throw err;
-        }
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        // A draft the user already deleted by hand is the outcome we
+        // wanted anyway, so "not found" counts as success.
+        await mailbox.deleteDraft(action.target);
         break;
       }
       case "unarchive": {
@@ -144,14 +153,9 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        await unarchiveMessages(client, ids);
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        await mailbox.unarchive(action.target);
         break;
       }
       case "remove_label": {
@@ -163,17 +167,12 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
         // Strips the label from the messages. The label itself stays —
         // deleting it would take it off anything else that carries it,
         // which is well beyond undoing this one action.
-        await removeLabel(client, ids, labelId);
+        await mailbox.untag(action.target);
         break;
       }
       case "delete_task": {
@@ -198,23 +197,10 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        try {
-          await deleteFilter(client, filterId);
-        } catch (err) {
-          // Already gone is the state we were after.
-          const code =
-            typeof err === "object" && err && "code" in err
-              ? (err as { code: number }).code
-              : null;
-          if (code !== 404) throw err;
-        }
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        // Already gone is the state we were after.
+        await mailbox.deleteFilter(filterId, { ignoreMissing: true });
         break;
       }
       case "untrash": {
@@ -227,17 +213,43 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        await untrashMessages(client, ids);
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        await mailbox.untrash(action.target);
         break;
       }
       case "delete_event": {
+        // An Outlook event Nexus created: addressed by id + calendar, like
+        // Google. If it had guests, Outlook emails them the cancellation
+        // — they got the invitation, so that's the honest reversal, and
+        // the same thing the Google branch below does with notify=true.
+        if (action.target.source === "microsoft") {
+          const { eventId, calendarId } = action.target;
+          if (!eventId || !calendarId) {
+            return NextResponse.json(
+              { error: "That action didn't record an event to remove." },
+              { status: 422 }
+            );
+          }
+          try {
+            const client = await getMicrosoftClientForUser(userId);
+            if (!client) {
+              return NextResponse.json(
+                { error: "Microsoft not connected", code: "not_connected" },
+                { status: 400 }
+              );
+            }
+            await deleteOutlookEvent(client, calendarId, eventId);
+          } catch (err) {
+            if (isMicrosoftAuthFailure(err)) {
+              const { body, status } = microsoftFailureResponse(err, "Couldn't undo that.");
+              return NextResponse.json(body, { status });
+            }
+            throw err;
+          }
+          break;
+        }
+
         // An Apple event Nexus created is addressed by the CalDAV object
         // URL it got back at creation, not by an id and a calendar.
         if (action.target.source === "apple") {
@@ -287,6 +299,79 @@ async function reverse(
             { error: "That action didn't record enough to restore." },
             { status: 422 }
           );
+        }
+
+        // An Outlook deletion snapshots Graph's own fields (times in the
+        // event's zone, the recurrence pattern verbatim) and replays them.
+        if (action.target.source === "microsoft") {
+          let snapshot: OutlookEventSnapshot;
+          try {
+            snapshot = JSON.parse(raw) as OutlookEventSnapshot;
+          } catch {
+            return NextResponse.json(
+              { error: "That action's saved copy of the event is unreadable." },
+              { status: 422 }
+            );
+          }
+
+          // Graph sends invitations whenever an event with guests is
+          // created, with no way to stop it. So this asks first, the same
+          // way the delete did — the user sees "this will email your N
+          // guests" before it happens, not after.
+          const replay = restorableSnapshot(snapshot);
+          if (replay.attendees.length > 0 && !options.acknowledgeNotify) {
+            const n = replay.attendees.length;
+            return NextResponse.json(
+              {
+                error: `Putting this back will email ${n} guest${
+                  n === 1 ? "" : "s"
+                } a new invitation — Outlook always does when a meeting is created. Restore anyway?`,
+                code: "guests_will_be_notified",
+                guestCount: n,
+              },
+              { status: 409 }
+            );
+          }
+
+          try {
+            const client = await getMicrosoftClientForUser(userId);
+            if (!client) {
+              return NextResponse.json(
+                { error: "Microsoft not connected", code: "not_connected" },
+                { status: 400 }
+              );
+            }
+            const restored = await restoreOutlookEvent(client, snapshot);
+
+            // Say exactly what didn't come back, rather than a generic
+            // "restored".
+            const notes: string[] = ["It's a new event, so its link and id changed."];
+            if (snapshot.isOnlineMeeting && snapshot.isOrganizer) {
+              notes.push("It has a new Teams link.");
+            }
+            if (snapshot.bodyDropped) notes.push("The original notes weren't kept.");
+            if (snapshot.recurrence) {
+              notes.push("Single occurrences that had been moved are back at their usual time.");
+            }
+            if (!snapshot.isOrganizer && snapshot.attendees.length > 0) {
+              notes.push("You were a guest, so it's back as a private copy without the guest list.");
+            } else if (replay.attendees.length > 0) {
+              notes.push("Guests were sent a new invitation.");
+            }
+
+            return NextResponse.json({
+              ok: true,
+              recreated: true,
+              eventId: restored.id,
+              note: notes.join(" "),
+            });
+          } catch (err) {
+            if (isMicrosoftAuthFailure(err)) {
+              const { body, status } = microsoftFailureResponse(err, "Couldn't restore that.");
+              return NextResponse.json(body, { status });
+            }
+            throw err;
+          }
         }
 
         // An Apple deletion snapshots the .ics fields rather than a
@@ -366,4 +451,14 @@ async function reverse(
   }
 
   return NextResponse.json({ ok: true });
+}
+
+// The mailbox an action was taken in is no longer connected (or, for
+// Outlook, mail has been turned off). Never retried against the other
+// mailbox: the ids in the row only mean anything in the one they came from.
+function mailboxGone(target: Record<string, string>) {
+  return NextResponse.json(
+    { error: `${MAILBOX_LABEL[providerOfTarget(target)]} not connected`, code: "not_connected" },
+    { status: 400 }
+  );
 }

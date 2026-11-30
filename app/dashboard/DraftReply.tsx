@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 // The propose → approve → execute loop, at its smallest.
 //
@@ -27,17 +27,27 @@ type State =
 export default function DraftReply({
   messageId,
   onDrafted,
+  autoStart = false,
 }: {
   messageId: string;
   onDrafted?: () => void;
+  // Start drafting as soon as this appears — for a "Reply" button that
+  // has already said what it's going to do, so a second click to
+  // "Draft reply" would only be in the way. "Tell it what to say" is
+  // still there after a Discard.
+  autoStart?: boolean;
 }) {
-  const [state, setState] = useState<State>({ kind: "idle" });
+  // Outlook message ids carry an "ol:" prefix (lib/mail/types.ts).
+  const outlook = messageId.startsWith("ol:");
+  const mailboxName = outlook ? "Outlook" : "Gmail";
+  const [state, setState] = useState<State>(
+    autoStart ? { kind: "drafting" } : { kind: "idle" }
+  );
   const [instruction, setInstruction] = useState("");
   const [showInstruction, setShowInstruction] = useState(false);
   const [discarding, setDiscarding] = useState(false);
 
-  async function generate() {
-    setState({ kind: "drafting" });
+  async function request(instruction: string) {
     try {
       const res = await fetch("/api/gmail/draft", {
         method: "POST",
@@ -74,6 +84,23 @@ export default function DraftReply({
     }
   }
 
+  async function generate() {
+    setState({ kind: "drafting" });
+    await request(instruction);
+  }
+
+  // Every draft lands in the user's Gmail, so it must be asked for
+  // exactly once. React runs effects twice in development; the ref
+  // survives that, the second run sees it set, and only one draft is made.
+  const started = useRef(false);
+  useEffect(() => {
+    if (!autoStart || started.current) return;
+    started.current = true;
+    void request("");
+    // Mount-only on purpose: autoStart means "once, when shown".
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function discard(actionId: string | null) {
     if (!actionId) {
       setState({ kind: "idle" });
@@ -96,7 +123,7 @@ export default function DraftReply({
       <div className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/50 p-3">
         <div className="flex items-baseline justify-between gap-3">
           <p className="text-xs font-medium text-indigo-900">
-            Draft saved to Gmail
+            Draft saved to {mailboxName}
           </p>
           <p className="truncate text-xs text-indigo-700" title={draft.to}>
             To {draft.to}
@@ -120,7 +147,7 @@ export default function DraftReply({
             rel="noreferrer"
             className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
           >
-            Open in Gmail
+            Open in {mailboxName}
           </a>
           <button
             type="button"
@@ -144,8 +171,11 @@ export default function DraftReply({
         <p className="mb-2 rounded-xl bg-red-50 px-2.5 py-1.5 text-xs text-red-800">
           {state.message}{" "}
           {state.needsReconnect && (
-            <a href="/api/google/connect" className="font-medium underline">
-              Reconnect Gmail
+            <a
+              href={outlook ? "/api/microsoft/connect?mail=1" : "/api/google/connect"}
+              className="font-medium underline"
+            >
+              Reconnect {mailboxName}
             </a>
           )}
         </p>

@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { getAuthorizedClientForUser, hasScope, GMAIL_SETTINGS_SCOPE } from "@/lib/google";
-import { criteriaAreUsable, previewFilter, type FilterCriteria } from "@/lib/filters";
+import { criteriaAreUsable, type FilterCriteria } from "@/lib/filters";
+import { filterTargets, readRequestedMailboxes } from "@/lib/mail/filter-targets";
 import {
   MAX_DESCRIPTION_LENGTH,
   parseFilterDescription,
@@ -28,11 +28,14 @@ export async function POST(request: NextRequest) {
 
   let description: string | undefined;
   let criteria: FilterCriteria | undefined;
+  let requested: ReturnType<typeof readRequestedMailboxes> = null;
   try {
     const body = (await request.json()) as {
       description?: unknown;
       criteria?: unknown;
+      mailboxes?: unknown;
     };
+    requested = readRequestedMailboxes(body.mailboxes);
     if (typeof body.description === "string" && body.description.trim()) {
       description = body.description.trim().slice(0, MAX_DESCRIPTION_LENGTH);
     }
@@ -53,28 +56,16 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
-      return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
-        { status: 400 }
-      );
-    }
-    if (!hasScope(client.credentials.scope, GMAIL_SETTINGS_SCOPE)) {
-      return NextResponse.json(
-        {
-          error: "Nexus needs permission to manage your Gmail filters.",
-          code: "scope_missing",
-        },
-        { status: 403 }
-      );
+    const targets = await filterTargets(userId, requested);
+    if (!targets.ok) {
+      return NextResponse.json(targets.body, { status: targets.status });
     }
 
     let label = "Untitled rule";
     let concern: string | null = null;
 
     if (!criteria && description) {
-      const parsed = await parseFilterDescription(description);
+      const parsed = await parseFilterDescription(userId, description);
       criteria = parsed.criteria;
       label = parsed.label;
       concern = parsed.concern;
@@ -102,9 +93,25 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const preview = await previewFilter(client, criteria);
+    // One preview per chosen mailbox, each run against what that
+    // mailbox's rule will actually do.
+    const finalCriteria = criteria;
+    const previews = await Promise.all(
+      targets.mailboxes.map(async (mailbox) => ({
+        mailbox: mailbox.provider,
+        label: mailbox.label,
+        preview: await mailbox.previewFilter(finalCriteria),
+      }))
+    );
 
-    return NextResponse.json({ criteria, label, concern, preview });
+    return NextResponse.json({
+      criteria,
+      label,
+      concern,
+      // The first mailbox's preview, where a single-mailbox client reads it.
+      preview: previews[0].preview,
+      previews,
+    });
   } catch (err) {
     console.error("Filter preview failed", errorMessage(err));
     return NextResponse.json(

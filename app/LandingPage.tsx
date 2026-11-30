@@ -79,12 +79,13 @@ export default function LandingPage({
           <div className="grid items-center gap-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:gap-16">
             <div>
               <h1 className="max-w-[18ch] text-[clamp(2.5rem,5.4vw,4.25rem)] font-semibold leading-[1.02] tracking-[-0.035em] text-ink">
-                An assistant that has already read your inbox.
+                A chief of staff for people who run the whole business.
               </h1>
 
               <p className="mt-7 max-w-[54ch] text-[17px] leading-[1.65] text-ink-muted">
-                Nexus goes through your mail and calendar before you do, tells
-                you the few things that actually need you today, and handles
+                Built for solo founders and small business owners. Nexus reads
+                your mail and calendar before you do and tells you who is waiting
+                on you, what money is moving and what you promised, then handles
                 the replies and the scheduling on your say-so.
               </p>
 
@@ -94,8 +95,8 @@ export default function LandingPage({
               </div>
 
               <p className="mt-6 max-w-[46ch] text-[13.5px] leading-relaxed text-ink-ghost">
-                Connects to Gmail and Google Calendar, and to iCloud Calendar
-                if you use it. No card needed to start.
+                Connects to Gmail and Google Calendar, plus Outlook and iCloud
+                calendars if you use them. No card needed to start.
               </p>
             </div>
 
@@ -108,19 +109,19 @@ export default function LandingPage({
         <section id="what-it-does" className="border-t border-line bg-white">
           <div className="mx-auto w-full max-w-[1160px] px-6 py-20 sm:px-10">
             <h2 className="max-w-[26ch] text-[30px] font-semibold leading-[1.15] tracking-[-0.02em] text-ink sm:text-[34px]">
-              Three things, and it does them properly.
+              Built for the person who is the whole team.
             </h2>
 
             <dl className="mt-14 grid gap-x-12 gap-y-12 sm:grid-cols-2 lg:grid-cols-3">
               <div className="border-t-2 border-ink pt-5">
                 <dt className="text-[17px] font-semibold text-ink">
-                  One brief, not an inbox
+                  Who&apos;s waiting, what&apos;s owed
                 </dt>
                 <dd className="mt-3 text-[15px] leading-[1.6] text-ink-muted">
-                  Every morning, the handful of things that need a decision —
-                  drawn from your mail and your calendar together, so a
-                  message about Thursday&apos;s meeting arrives next to the
-                  meeting. It names the person and the deadline rather than
+                  Every morning: the customers and leads waiting on a reply,
+                  oldest first; the invoices, payouts and failed charges in
+                  your inbox; and what you told people you&apos;d do. It names
+                  the person, the amount and the deadline instead of
                   summarising your subject lines back at you.
                 </dd>
               </div>
@@ -130,8 +131,8 @@ export default function LandingPage({
                   It acts, and you can take it back
                 </dt>
                 <dd className="mt-3 text-[15px] leading-[1.6] text-ink-muted">
-                  Ask it to clear the newsletters or reply to Sarah and it
-                  does, then writes down what it did with an undo next to it.
+                  Ask it to clear the newsletters or draft the quote for Dana
+                  and it does, then writes down what it did with an undo next to it.
                   Nothing it touches is unrecoverable, which is the only
                   reason it&apos;s safe to let it touch anything.
                 </dd>
@@ -219,8 +220,8 @@ export default function LandingPage({
               Read one brief and see if it&apos;s right.
             </h2>
             <p className="mx-auto mt-5 max-w-[48ch] text-[16px] leading-[1.65] text-ink-muted">
-              Connect your mail and Nexus will have your first brief ready in
-              about twenty seconds.
+              Connect your mail and in about twenty seconds you&apos;ll see who
+              is waiting on you, what money is moving and what you promised.
             </p>
             <div className="mt-9 flex justify-center">{closingCta}</div>
           </div>
@@ -280,7 +281,7 @@ function BriefPreview() {
           <Orb mode="idle" size={34} />
           <div className="min-w-0">
             <p className="text-[14px] font-semibold text-ink">
-              Thursday brief
+              Thursday brief · Lee Studio
             </p>
             <p className="text-[12.5px] text-ink-ghost">
               Across your mail and calendar
@@ -290,23 +291,28 @@ function BriefPreview() {
 
         <div className="px-5 py-5">
           <p className="text-[15px] font-medium text-ink">
-            Two things need you today.
+            Three people are waiting on you.
           </p>
           <p className="mt-2 text-[14px] leading-[1.55] text-ink-muted">
-            The board deck is still unsent and the meeting it&apos;s for is at
-            two. Everything else can wait until tomorrow.
+            A client has waited two days on a quote, and the Harbor invoice is
+            due Friday. The rest can wait.
           </p>
 
           <ul className="mt-5 flex flex-col gap-3">
             <PreviewPriority
-              title="Send the board deck"
-              reason="Asked for it twice; the review is at 2:00"
-              tag="Mail"
+              title="Reply to Dana at Acme"
+              reason="Wants a quote for 20 units; waiting 2 days"
+              tag="Waiting"
             />
             <PreviewPriority
-              title="Confirm Friday's reschedule"
-              reason="Three guests are waiting on a new time"
-              tag="Calendar"
+              title="Pay Harbor Print, $840"
+              reason="Invoice due Friday; second reminder"
+              tag="Money"
+            />
+            <PreviewPriority
+              title="Send Sam the proposal"
+              reason="You said you'd send it this week"
+              tag="Promise"
             />
           </ul>
 
@@ -318,7 +324,7 @@ function BriefPreview() {
               What Nexus did this morning
             </p>
             <ul className="mt-3 flex flex-col gap-2.5">
-              <PreviewAction time="08:41" label="Drafted a reply to Sarah" />
+              <PreviewAction time="08:41" label="Drafted a quote reply to Dana" />
               <PreviewAction time="08:41" label="Archived 14 newsletters" />
             </ul>
           </div>

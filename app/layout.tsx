@@ -98,7 +98,14 @@ export default function RootLayout({
   return (
     <ClerkProvider appearance={clerkAppearance} afterSignOutUrl="/">
       <html lang="en" className={`${sans.variable} ${mono.variable}`}>
-        <body className="font-sans">{children}</body>
+        {/* Browser extensions (Grammarly, password managers) stamp their
+            own attributes onto <body> before React loads, which React's
+            development mode reports as a hydration error on every page.
+            This ignores attribute differences on this one element only —
+            it doesn't hide mismatches anywhere inside the page. */}
+        <body className="font-sans" suppressHydrationWarning>
+          {children}
+        </body>
       </html>
     </ClerkProvider>
   );

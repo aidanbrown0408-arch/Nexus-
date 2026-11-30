@@ -36,7 +36,7 @@ export default function DeleteAccount() {
     <section className="mt-10 rounded-panel border border-red-200 bg-white p-6">
       <h2 className="text-[17px] font-semibold text-ink">Delete account</h2>
       <p className="mt-2 text-sm text-neutral-600">
-        Disconnects Google and iCloud, revokes Nexus&apos;s access to them,
+        Disconnects Google, Microsoft and iCloud, removes Nexus&apos;s access to them,
         and permanently deletes your profile, reminders, memory, briefs and
         activity history, then your sign-in. Nothing in your Gmail or
         calendar is changed. This can&apos;t be undone.

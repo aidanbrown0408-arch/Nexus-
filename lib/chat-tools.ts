@@ -1,22 +1,11 @@
 import type { OAuth2Client } from "google-auth-library";
-import {
-  applyLabel,
-  archiveMessages,
-  createReplyDraft,
-  ensureLabel,
-  fetchOwnEmail,
-  fetchThread,
-  replyRecipient,
-} from "./gmail";
+import { replyRecipient } from "./gmail";
+import { pickMailbox } from "./mail/registry";
+import { groupByProvider, MAILBOX_LABEL, type MailProvider } from "./mail/types";
 import { draftReply } from "./drafts";
 import { actionTarget, logAction, type ActionRecord } from "./actions";
 import { createTask, MAX_TITLE_LENGTH } from "./prep";
-import {
-  hasScope,
-  canDraft,
-  GMAIL_MODIFY_SCOPE,
-  CALENDAR_EVENTS_SCOPE,
-} from "./google";
+import { hasScope, CALENDAR_EVENTS_SCOPE } from "./google";
 import {
   createEvent,
   listWritableCalendars,
@@ -28,6 +17,16 @@ import {
   listWritableAppleCalendars,
   type AppleCredentials,
 } from "./apple";
+import {
+  createOutlookEvent,
+  listWritableOutlookCalendars,
+} from "./outlook";
+import {
+  CALENDARS_READWRITE_SCOPE,
+  getMicrosoftClientForUser,
+  hasScope as hasMicrosoftScope,
+  type MicrosoftClient,
+} from "./microsoft";
 import {
   describeRecurrence,
   parseRecurrence,
@@ -68,8 +67,13 @@ import { errorMessage } from "./supabase";
 
 export type ToolContext = {
   userId: string;
-  client: OAuth2Client;
+  // The Google connection, for Google Calendar. Null when the user has no
+  // Google account connected — Outlook and iCloud still work.
+  client: OAuth2Client | null;
   profile: UserProfileRow | null;
+  // Every mailbox the user has connected. Mail tools act on the one a
+  // message id belongs to, never on a default.
+  mailboxes: MailProvider[];
 };
 
 export type ToolOutcome = {
@@ -78,7 +82,22 @@ export type ToolOutcome = {
   result: string;
   // What actually changed, for the UI to show and offer to undo.
   action?: ActionRecord | null;
+  // When one call changed two mailboxes, the other mailbox's row. Each
+  // has its own undo, so each is shown.
+  moreActions?: ActionRecord[];
 };
+
+// Which account to reconnect for a missing mail permission, in the words
+// the user knows it by.
+function accountName(mailbox: MailProvider): string {
+  return mailbox.provider === "google" ? "Google" : "Microsoft";
+}
+
+// Only when two mailboxes are in play does the user need telling which
+// one something happened in.
+function inMailbox(mailbox: MailProvider, mailboxes: MailProvider[]): string {
+  return mailboxes.length > 1 ? ` in ${MAILBOX_LABEL[mailbox.provider]}` : "";
+}
 
 export const CHAT_TOOLS = [
   {
@@ -154,7 +173,7 @@ export const CHAT_TOOLS = [
   {
     name: "create_event",
     description:
-      "Add an event to the user's Google or iCloud calendar. Never " +
+      "Add an event to the user's Google, Outlook or iCloud calendar. Never " +
       "invites anyone — there is no way to pass guests to this tool, so " +
       "use it freely for personal appointments, classes, blocked time, " +
       "reminders, anything with nobody else on it. If the user wants " +
@@ -290,17 +309,34 @@ function knownIds(requested: unknown, known: Set<string>): string[] {
 // calendar is just as likely to be the iCloud one. No match, or no name
 // given at all, falls back to the user's primary Google calendar — the
 // same default the dashboard form refuses to guess, but a chat tool
-// with no calendar picker in front of it has to land somewhere.
+// with no calendar picker in front of it has to land somewhere. After
+// Google comes the default Outlook calendar, then iCloud, so adding
+// Microsoft changes nothing for anyone whose Google calendar was
+// already the fallback.
 async function pickCalendar(
   userId: string,
-  client: OAuth2Client,
+  client: OAuth2Client | null,
   wanted: string
 ): Promise<
   | { source: "google"; id: string; name: string }
   | { source: "apple"; id: string; name: string; credentials: AppleCredentials }
+  | { source: "microsoft"; id: string; name: string; microsoft: MicrosoftClient }
   | null
 > {
-  const googleCalendars = await listWritableCalendars(client).catch(() => []);
+  const googleCalendars = client
+    ? await listWritableCalendars(client).catch(() => [])
+    : [];
+
+  let microsoft: MicrosoftClient | null = null;
+  try {
+    microsoft = await getMicrosoftClientForUser(userId);
+  } catch {
+    // Microsoft simply isn't in play for this pick.
+  }
+  const outlookCalendars =
+    microsoft && hasMicrosoftScope(microsoft.scope, CALENDARS_READWRITE_SCOPE)
+      ? await listWritableOutlookCalendars(microsoft).catch(() => [])
+      : [];
 
   let appleCredentials: AppleCredentials | null = null;
   try {
@@ -316,6 +352,10 @@ async function pickCalendar(
     const needle = wanted.toLowerCase();
     const google = googleCalendars.find((c) => c.name.toLowerCase() === needle);
     if (google) return { source: "google", id: google.id, name: google.name };
+    const outlook = outlookCalendars.find((c) => c.name.toLowerCase() === needle);
+    if (outlook && microsoft) {
+      return { source: "microsoft", id: outlook.id, name: outlook.name, microsoft };
+    }
     const apple = appleCalendars.find((c) => c.name.toLowerCase() === needle);
     if (apple && appleCredentials) {
       return {
@@ -329,6 +369,11 @@ async function pickCalendar(
 
   const primary = googleCalendars.find((c) => c.primary) ?? googleCalendars[0];
   if (primary) return { source: "google", id: primary.id, name: primary.name };
+
+  const outlookDefault = outlookCalendars.find((c) => c.primary) ?? outlookCalendars[0];
+  if (outlookDefault && microsoft) {
+    return { source: "microsoft", id: outlookDefault.id, name: outlookDefault.name, microsoft };
+  }
 
   const fallbackApple = appleCalendars[0];
   if (fallbackApple && appleCredentials) {
@@ -377,7 +422,7 @@ export async function runChatTool(
   context: ToolContext,
   visibleIds: Set<string>
 ): Promise<ToolOutcome> {
-  const { userId, client, profile } = context;
+  const { userId, client, profile, mailboxes } = context;
 
   try {
     if (name === "draft_reply") {
@@ -385,32 +430,34 @@ export async function runChatTool(
       if (!visibleIds.has(messageId)) {
         return { result: "No such message in the list you were given." };
       }
-      if (!canDraft(client.credentials.scope)) {
+      const mailbox = pickMailbox(mailboxes, messageId);
+      if (!mailbox) return { result: "That mailbox isn't connected any more." };
+      if (!mailbox.capabilities().draft) {
         return {
           result:
             "Nexus doesn't have permission to create drafts yet — the " +
-            "user needs to reconnect Google.",
+            `user needs to reconnect ${accountName(mailbox)}.`,
         };
       }
 
-      const thread = await fetchThread(client, messageId);
+      const thread = await mailbox.fetchThread(messageId);
       let selfEmail: string | null = null;
       try {
-        selfEmail = await fetchOwnEmail(client);
+        selfEmail = await mailbox.ownAddress();
       } catch {
         // A draft addressed to the last sender is right most of the time.
       }
 
       const instruction =
         typeof input.instruction === "string" ? input.instruction : undefined;
-      const { body } = await draftReply(thread, selfEmail, instruction, profile);
+      const { body } = await draftReply(userId, thread, selfEmail, instruction, profile);
       const to = replyRecipient(thread, selfEmail);
-      const draft = await createReplyDraft(client, thread, to, body);
+      const draft = await mailbox.createReplyDraft(thread, to, body);
 
       const action = await logAction(userId, {
         kind: "draft_reply",
         summary: `Drafted a reply to ${to} about "${thread.subject}"`,
-        target: actionTarget.draft(draft.draftId, draft.threadId),
+        target: { ...actionTarget.draft(draft.draftId, draft.threadId), ...draft.undo },
         undo: "delete_draft",
       });
 
@@ -418,7 +465,7 @@ export async function runChatTool(
         // The draft's text goes back to the model so it can show the user
         // what it wrote rather than claiming a draft exists and leaving
         // them to go find it.
-        result: `Draft saved to Gmail, addressed to ${to}. The text is:\n\n${body}`,
+        result: `Draft saved to ${mailbox.label}, addressed to ${to}. The text is:\n\n${body}`,
         action,
       };
     }
@@ -426,24 +473,39 @@ export async function runChatTool(
     if (name === "archive_messages") {
       const ids = knownIds(input.messageIds, visibleIds);
       if (!ids.length) return { result: "None of those ids are in the list." };
-      if (!hasScope(client.credentials.scope, GMAIL_MODIFY_SCOPE)) {
-        return {
-          result:
-            "Nexus doesn't have permission to archive yet — the user " +
-            "needs to reconnect Google.",
-        };
+      const what = String(input.summary ?? "messages").slice(0, 80);
+
+      // One write and one log row per mailbox, so each undo goes back to
+      // the account those messages came from.
+      const actions: ActionRecord[] = [];
+      for (const [, group] of groupByProvider(ids)) {
+        const mailbox = pickMailbox(mailboxes, group[0]);
+        if (!mailbox) return { result: "That mailbox isn't connected any more." };
+        if (!mailbox.capabilities().modify) {
+          return {
+            result:
+              "Nexus doesn't have permission to archive yet — the user " +
+              `needs to reconnect ${accountName(mailbox)}.`,
+          };
+        }
+        const undo = await mailbox.archive(group);
+        const action = await logAction(userId, {
+          kind: "archive",
+          summary: `Archived ${group.length} message${group.length === 1 ? "" : "s"}${inMailbox(
+            mailbox,
+            mailboxes
+          )} — ${what}`,
+          target: { ...actionTarget.messages(group), ...undo },
+          undo: "unarchive",
+        });
+        if (action) actions.push(action);
       }
 
-      await archiveMessages(client, ids);
-      const what = String(input.summary ?? "messages").slice(0, 80);
-      const action = await logAction(userId, {
-        kind: "archive",
-        summary: `Archived ${ids.length} message${ids.length === 1 ? "" : "s"} — ${what}`,
-        target: actionTarget.messages(ids),
-        undo: "unarchive",
-      });
-
-      return { result: `Archived ${ids.length}. Undoable.`, action };
+      return {
+        result: `Archived ${ids.length}. Undoable.`,
+        action: actions[0] ?? null,
+        moreActions: actions.slice(1),
+      };
     }
 
     if (name === "label_messages") {
@@ -451,24 +513,39 @@ export async function runChatTool(
       const labelName = String(input.label ?? "").trim();
       if (!ids.length) return { result: "None of those ids are in the list." };
       if (!labelName) return { result: "No label name given." };
-      if (!hasScope(client.credentials.scope, GMAIL_MODIFY_SCOPE)) {
-        return {
-          result:
-            "Nexus doesn't have permission to label yet — the user needs " +
-            "to reconnect Google.",
-        };
+
+      const actions: ActionRecord[] = [];
+      let applied = labelName;
+      for (const [, group] of groupByProvider(ids)) {
+        const mailbox = pickMailbox(mailboxes, group[0]);
+        if (!mailbox) return { result: "That mailbox isn't connected any more." };
+        if (!mailbox.capabilities().modify) {
+          return {
+            result:
+              "Nexus doesn't have permission to label yet — the user needs " +
+              `to reconnect ${accountName(mailbox)}.`,
+          };
+        }
+        const label = await mailbox.ensureTag(labelName);
+        applied = label.name;
+        const undo = await mailbox.tag(group, label);
+        const action = await logAction(userId, {
+          kind: "label",
+          summary: `Labelled ${group.length} message${group.length === 1 ? "" : "s"} "${label.name}"${inMailbox(
+            mailbox,
+            mailboxes
+          )}`,
+          target: { ...actionTarget.messages(group, label.id), ...undo },
+          undo: "remove_label",
+        });
+        if (action) actions.push(action);
       }
 
-      const label = await ensureLabel(client, labelName);
-      await applyLabel(client, ids, label.id);
-      const action = await logAction(userId, {
-        kind: "label",
-        summary: `Labelled ${ids.length} message${ids.length === 1 ? "" : "s"} "${label.name}"`,
-        target: actionTarget.messages(ids, label.id),
-        undo: "remove_label",
-      });
-
-      return { result: `Labelled ${ids.length} as "${label.name}".`, action };
+      return {
+        result: `Labelled ${ids.length} as "${applied}".`,
+        action: actions[0] ?? null,
+        moreActions: actions.slice(1),
+      };
     }
 
     if (name === "create_event") {
@@ -507,7 +584,7 @@ export async function runChatTool(
         typeof input.calendar === "string" ? input.calendar.trim() : "";
       const target = await pickCalendar(userId, client, wanted);
       if (!target) {
-        if (!hasScope(client.credentials.scope, CALENDAR_EVENTS_SCOPE)) {
+        if (client && !hasScope(client.credentials.scope, CALENDAR_EVENTS_SCOPE)) {
           return {
             result:
               "Nexus doesn't have permission to add calendar events yet " +
@@ -517,7 +594,7 @@ export async function runChatTool(
         return {
           result:
             "No writable calendar found — the user needs to connect " +
-            "Google or iCloud Calendar first.",
+            "Google, Microsoft or iCloud Calendar first.",
         };
       }
 
@@ -526,7 +603,7 @@ export async function runChatTool(
         : "";
 
       if (target.source === "google") {
-        if (!hasScope(client.credentials.scope, CALENDAR_EVENTS_SCOPE)) {
+        if (!client || !hasScope(client.credentials.scope, CALENDAR_EVENTS_SCOPE)) {
           return {
             result:
               "Nexus doesn't have permission to add calendar events yet " +
@@ -549,6 +626,35 @@ export async function runChatTool(
             eventId: event.id,
             calendarId: event.calendarId,
             source: "google",
+          },
+          undo: "delete_event",
+        });
+        return {
+          result: `Added "${event.summary}" to ${target.name}${repeatsSuffix}.`,
+          action,
+        };
+      }
+
+      if (target.source === "microsoft") {
+        // No attendees, same as every other path this tool has — so
+        // nothing here can send an invitation.
+        const event = await createOutlookEvent(target.microsoft, {
+          calendarId: target.id,
+          summary,
+          start,
+          end,
+          allDay,
+          location,
+          recurrence: recurrence ?? undefined,
+          timeZone: profile?.timezone ?? null,
+        });
+        const action = await logAction(userId, {
+          kind: "event_create",
+          summary: `Added "${event.summary}" to ${target.name} (Outlook)${repeatsSuffix}`,
+          target: {
+            eventId: event.id,
+            calendarId: event.calendarId,
+            source: "microsoft",
           },
           undo: "delete_event",
         });

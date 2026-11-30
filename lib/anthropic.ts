@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { trackUsage, type UsageTag } from "./usage";
 
 // Models used by each Claude-backed feature. Kept here so every caller
 // agrees on them, and so one can move without dragging the other.
@@ -131,6 +132,10 @@ type StructuredRequest = {
   messages: Anthropic.MessageParam[];
   schema: JsonSchema;
   effort?: "low" | "medium" | "high";
+  // Who this call is for and which feature made it — recorded with its
+  // token counts so real costs can be measured (lib/usage.ts). Required
+  // so no new caller can forget it.
+  usage: UsageTag;
 };
 
 // One model call whose answer is a JSON object matching `schema`.
@@ -145,6 +150,7 @@ export async function generateStructured({
   messages,
   schema,
   effort,
+  usage,
 }: StructuredRequest): Promise<unknown> {
   const response = await getAnthropicClient().messages.create({
     model,
@@ -156,6 +162,9 @@ export async function generateStructured({
       format: { type: "json_schema", schema: toStructuredSchema(schema) },
     },
   });
+  // Recorded before any check below: a refused or truncated answer was
+  // still paid for.
+  trackUsage(usage, model, response.usage);
 
   // A refusal can come back as a 200 whose text doesn't match the
   // schema, and `max_tokens` truncates the JSON mid-value. Both are a

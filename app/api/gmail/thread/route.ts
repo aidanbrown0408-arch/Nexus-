@@ -1,20 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import {
-  getAuthorizedClientForUser,
-  googleFailureResponse,
-} from "@/lib/google";
-import { fetchThread } from "@/lib/gmail";
+import { getMailboxForId, mailFailure } from "@/lib/mail/registry";
+import { MAILBOX_LABEL, providerOfId } from "@/lib/mail/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Read one conversation in full.
-//
-// The inbox list carries a 100-character snippet, which is enough to
-// decide whether a message matters and never enough to act on it. This is
-// what the row expands into: the whole thread, oldest first, fetched on
-// demand so opening the inbox stays one request instead of twenty.
 export async function GET(request: NextRequest) {
   const { userId } = await auth();
   if (!userId) {
@@ -29,23 +20,22 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  // The id says which mailbox the message lives in.
+  const provider = providerOfId(messageId);
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
+    const mailbox = await getMailboxForId(userId, messageId);
+    if (!mailbox) {
       return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
+        { error: `${MAILBOX_LABEL[provider]} not connected`, code: "not_connected" },
         { status: 400 }
       );
     }
 
-    const thread = await fetchThread(client, messageId, { full: true });
+    const thread = await mailbox.fetchThread(messageId, { full: true });
     return NextResponse.json({ thread });
   } catch (err: unknown) {
-    console.error("Gmail thread fetch failed", err);
-    const { body, status } = googleFailureResponse(
-      err,
-      "Couldn't open that email."
-    );
+    console.error(`${MAILBOX_LABEL[provider]} thread fetch failed`, err);
+    const { body, status } = await mailFailure(provider, err, "Couldn't open that email.");
     return NextResponse.json(body, { status });
   }
 }

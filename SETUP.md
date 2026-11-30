@@ -297,6 +297,27 @@ idempotent. It:
   the per-user limits in `lib/rate-limit.ts`. Until it is applied the
   limiter fails open and logs that it is not limiting anything.
 
+### 1a-undecies. Microsoft tokens (migration 005)
+
+Run `migrations/005-microsoft-tokens.sql` in the SQL editor. It is
+idempotent. It creates `microsoft_tokens` — one row per user who has
+connected a Microsoft account — with row-level security on and no
+policies, exactly like `google_tokens`: only the server, using the
+service role key, can read it. Both token columns hold ciphertext
+sealed with `TOKEN_ENCRYPTION_KEY`.
+
+It's a table of its own rather than a column on `google_tokens`, so
+nothing about an existing Google connection changes. Until it's applied,
+"Connect Microsoft" fails at the callback and every other calendar keeps
+working.
+
+### 1a-duodecies. Outlook mail switch (migration 006)
+
+Run `migrations/006-microsoft-mail.sql`. It adds one column,
+`microsoft_tokens.mail_enabled` (default off). Until it's applied,
+Outlook mail reads as off and **Turn on** reports that setup is needed;
+Gmail, Outlook Calendar and iCloud are unaffected.
+
 ### 1b. Grab the environment variables
 
 In Supabase → **Project Settings** → **API**, copy:
@@ -373,6 +394,96 @@ project or create a new one (top-left project dropdown → **New project**).
     `https://your-domain.com/api/google/callback`)
 - Create. Copy the **Client ID** and **Client secret**.
 
+## 2-bis. Microsoft Entra (Outlook Calendar)
+
+One app registration serves both personal Microsoft accounts
+(outlook.com, hotmail.com, live.com) and work or school Microsoft 365
+accounts. You need a Microsoft account to sign in to the Entra admin
+center; a free personal one works for registering the app.
+
+1. **Register the app.** Go to <https://entra.microsoft.com> →
+   **Identity** → **Applications** → **App registrations** → **New
+   registration**.
+   - **Name**: `Nexus`.
+   - **Supported account types**: *Accounts in any organizational
+     directory (Any Microsoft Entra ID tenant – Multitenant) and personal
+     Microsoft accounts (e.g. Skype, Xbox)*. This is what makes the
+     `common` endpoint work for both kinds of account — pick anything
+     narrower and personal or work sign-ins fail with AADSTS50020 /
+     unauthorized_client.
+   - **Redirect URI**: platform **Web** (not SPA — Nexus is a
+     confidential client and SPA redirect URIs refuse a client secret),
+     value `http://localhost:3000/api/microsoft/callback`.
+   - Register. From the **Overview** page copy the **Application
+     (client) ID** → `MICROSOFT_CLIENT_ID`.
+2. **Add the production redirect URI.** **Authentication** → under
+   **Web** → **Add URI** → `https://your-domain.com/api/microsoft/callback`.
+   Entra matches the redirect URI exactly (scheme, host, port, path, no
+   trailing slash), and `MICROSOFT_REDIRECT_URI` must be byte-for-byte
+   one of these. Leave **Implicit grant and hybrid flows** unticked —
+   Nexus uses the authorization code flow with PKCE.
+3. **Create a client secret.** **Certificates & secrets** → **Client
+   secrets** → **New client secret**. Description `Nexus`, expiry 24
+   months (the maximum). Copy the **Value** (not the Secret ID) right
+   away — it's shown once → `MICROSOFT_CLIENT_SECRET`. Put the expiry
+   date in your calendar: when it lapses every Microsoft connection fails
+   with `invalid_client`, which Nexus logs but can't fix for the user.
+4. **API permissions.** **API permissions** → **Add a permission** →
+   **Microsoft Graph** → **Delegated permissions**, add:
+   - `openid`, `profile`, `email`, `offline_access` (under OpenId
+     permissions)
+   - `User.Read`
+   - `Calendars.ReadWrite`
+
+   - For **Outlook mail**: `Mail.ReadWrite` and
+     `MailboxSettings.ReadWrite` (both **Delegated**).
+
+   Nothing else — never `Mail.Send` (Nexus doesn't send), never
+   `Mail.ReadWrite.Shared`, and no **Application** permissions. Listing
+   the mail permissions here doesn't ask anyone for them: Nexus requests
+   them only when a user turns on Outlook mail, so someone who connects
+   for the calendar never sees a mail consent screen. Don't click **Grant
+   admin consent** for your own tenant unless you want it; each user
+   consents for themselves.
+5. **Branding** (recommended before real users). **Branding &
+   properties**: name, logo, home page, terms and privacy URLs, and a
+   **Publisher domain** you've verified.
+6. **Publisher verification** (needed for most work/school accounts).
+   Microsoft blocks users from consenting to multi-tenant apps from
+   unverified publishers in many tenants, so a Microsoft 365 user may see
+   "Need admin approval" until this is done. It's free: join the
+   Microsoft AI Cloud Partner Program to get a Partner ID, then **Branding
+   & properties** → **Publisher verification** → add the Partner ID.
+   Personal accounts aren't affected. Until it's done, a work user's
+   admin can approve Nexus for their tenant instead.
+
+Then add the three variables in step 3, and run migrations 005 and 006
+(steps 1a-undecies and 1a-duodecies).
+
+**Outlook mail.** Once Microsoft is connected, the calendar card's
+footer shows **Outlook mail: off · Turn on**. Turning it on sends the
+user through Microsoft's consent screen for the two mail permissions;
+turning it off stops Nexus using Outlook mail immediately, without
+disconnecting the calendar. With Gmail and Outlook both on, the inbox,
+brief, triage and chat cover both, and filters ask which mailbox. See
+`MICROSOFT_VERIFICATION.md` before inviting work or school users.
+
+**Disconnecting.** Microsoft has no per-app token revocation endpoint,
+so "Disconnect Microsoft" deletes Nexus's stored tokens (after which
+Nexus can't reach the account) but can't withdraw the grant at
+Microsoft's end. Users who want that go to
+<https://account.live.com/consent/Manage> (personal) or
+<https://myapps.microsoft.com> (work); the app shows these links after
+disconnecting.
+
+**What's different from Google, on purpose.** Outlook emails a meeting's
+guests whenever its organizer changes or deletes it, and Graph has no
+way to stay quiet. Nexus says so in the edit and delete dialogs for
+those meetings (instead of a "notify guests" checkbox), the server
+refuses those changes unless the dialog confirmed it, and restoring a
+deleted Outlook meeting with guests asks first because it re-invites
+them.
+
 ## 3. Environment variables
 
 Copy `.env.local.example` to `.env.local` and fill in the highlighted
@@ -388,7 +499,13 @@ GOOGLE_CLIENT_ID=...                  # from step 2d
 GOOGLE_CLIENT_SECRET=...              # from step 2d
 GOOGLE_REDIRECT_URI=http://localhost:3000/api/google/callback
 
-# Encrypts Google tokens and iCloud passwords at rest
+# Microsoft OAuth (Outlook Calendar) — optional; without it the
+# "Connect Microsoft" button answers "not available right now"
+MICROSOFT_CLIENT_ID=...               # from step 2-bis.1
+MICROSOFT_CLIENT_SECRET=...           # from step 2-bis.3 (the Value)
+MICROSOFT_REDIRECT_URI=http://localhost:3000/api/microsoft/callback
+
+# Encrypts Google and Microsoft tokens and iCloud passwords at rest
 TOKEN_ENCRYPTION_KEY=...               # openssl rand -base64 32
 
 # App
@@ -1064,6 +1181,11 @@ that actually happened, not a hypothetical:
 
 | File | Guards against |
 | --- | --- |
+| `outlook-mapping.test.cjs` | Graph → event mapping: all-day and multi-day dates (including an all-day midnight shifted across the date line), named and Windows time zones and a DST changeover day, recurring occurrences carrying the series UID, cancelled events, Teams links, the attendee cap, and Graph's recurrence and dateTime shapes on the way back in |
+| `outlook-graph-writes.test.cjs` | Outlook create/edit/delete/snapshot/restore against a mocked Graph — the restore replaying times in the event's own zone and the recurrence verbatim, a Teams meeting's join link surviving an edit, and a nextLink pointing off Graph never getting the token |
+| `microsoft-auth.test.cjs` | Asking for more than the calendar-only scopes, scope strings in Microsoft's two spellings, PKCE, the state cookie format, and a wrong client secret being mistaken for "reconnect" |
+| `merge-three-way.test.cjs` | The same meeting on Google and Outlook showing twice when Outlook rewrote its UID — without collapsing two unrelated "Lunch" events or anything within one service |
+| `calendar-sources-isolation.test.cjs` | A Microsoft outage or expired token taking Google or iCloud events down with it, and a Google-only user seeing any difference |
 | `vips.test.cjs` | The VIP list failing in both directions — missing "my co-founder Marcus" (the format onboarding suggests), and "Ann" protecting `announcements@` |
 | `schedule.test.cjs` | Emailing twice across midnight, skipping the day 2am doesn't exist, and treating a Friday-night retry as Saturday |
 | `rss.test.cjs` | Nine ways a real publisher's feed broke the hand-rolled parser |

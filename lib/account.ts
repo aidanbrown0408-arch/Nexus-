@@ -1,6 +1,8 @@
 import { clerkClient } from "@clerk/nextjs/server";
 import { getSupabaseAdmin, errorMessage } from "./supabase";
 import { revokeGoogleAccess } from "./google";
+import { forgetMicrosoftClient } from "./microsoft";
+import { invalidateUserData } from "./ttl-cache";
 
 // Every table that holds rows keyed by a Clerk user id. A new table that
 // stores anything about a user belongs on this list — otherwise "delete
@@ -8,6 +10,7 @@ import { revokeGoogleAccess } from "./google";
 const USER_TABLES = [
   "google_tokens",
   "apple_credentials",
+  "microsoft_tokens",
   "prep_items",
   "prep_generations",
   "action_log",
@@ -15,6 +18,7 @@ const USER_TABLES = [
   "brief_cache",
   "brief_deliveries",
   "rate_limits",
+  "ai_usage",
   "user_profile",
 ] as const;
 
@@ -29,6 +33,11 @@ const USER_TABLES = [
 // and try again rather than orphaning data under an id nobody owns.
 export async function deleteAccount(userId: string): Promise<void> {
   await revokeGoogleAccess(userId);
+  // Microsoft has no per-app revoke (see lib/microsoft.ts); deleting the
+  // row below is what ends Nexus's access. The cached client goes first
+  // so nothing in flight keeps using it.
+  forgetMicrosoftClient(userId);
+  invalidateUserData(userId);
 
   const supabase = getSupabaseAdmin();
   const failures: string[] = [];

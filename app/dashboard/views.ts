@@ -2,11 +2,13 @@
 // switcher. Which one you're on lives in the URL (?view=…), so Back
 // works and the morning brief email can deep-link to ?view=reminders.
 
-export type View = "board" | "email" | "calendar" | "reminders" | "brief";
+export type View = "board" | "assistant" | "email" | "calendar" | "reminders" | "brief";
 
+// The brief lives on Home now, so it no longer has a tab of its own.
+// ?view=brief still resolves (to Home) so old links keep working.
 export const VIEWS: { id: View; label: string }[] = [
   { id: "board", label: "Home" },
-  { id: "brief", label: "Brief" },
+  { id: "assistant", label: "Assistant" },
   { id: "email", label: "Email" },
   { id: "calendar", label: "Calendar" },
   { id: "reminders", label: "Reminders" },

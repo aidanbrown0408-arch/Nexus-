@@ -4,50 +4,40 @@ import { useEffect, useState } from "react";
 import { useUser } from "@clerk/nextjs";
 import BriefSection from "./BriefSection";
 import ChatSection from "./ChatSection";
-import GmailSection from "./GmailSection";
 import CalendarSection from "./CalendarSection";
+import ConnectionBanner from "./ConnectionBanner";
 
-// The Home page: a greeting, then three columns — inbox on the left, the
-// assistant in the middle with the morning brief under it, calendar on
-// the right. Below lg it stacks, assistant first, since on a phone the
-// thing you came to do is talk to it.
+// Home, laid out for someone running a business:
 //
-// The full-screen buttons change the page (to the Email / Calendar
-// views) rather than holding their own state, so there's one source of
-// truth for which view you're on.
+//   greeting + one connection banner (only if something needs fixing)
+//   the assistant as a single slim "ask anything" bar
+//   the morning brief, open, taking the main column
+//   today's calendar and reminders in a rail on the right
+//
+// The inbox lives on its own Email page and the full conversation on the
+// Assistant page — Home is the one screen that says what needs you today,
+// not three panels competing for the middle. Below lg it stacks: brief
+// first, then the calendar.
 export default function Board({
   onOpenPage,
 }: {
-  onOpenPage: (view: "email" | "calendar") => void;
+  onOpenPage: (view: "email" | "calendar" | "assistant") => void;
 }) {
-  // When the brief is open it takes the middle column, and the assistant
-  // folds down to its slim bar above it — so you can read the brief and
-  // still ask about it.
-  const [briefOpen, setBriefOpen] = useState(false);
-
   return (
-    <div className="flex flex-col gap-5 py-6 lg:h-screen lg:py-7">
+    <div className="flex flex-col gap-5 py-6 lg:py-7">
       <Greeting />
+      <ConnectionBanner />
+      <ChatSection
+        variant="compact"
+        onExitFocus={() => onOpenPage("assistant")}
+        exitLabel="Open chat"
+      />
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.25fr)_minmax(0,0.9fr)]">
-        <div className="order-2 h-[60vh] lg:order-1 lg:h-full lg:min-h-0">
-          <GmailSection onToggleFocus={() => onOpenPage("email")} />
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1.65fr)_minmax(320px,1fr)]">
+        <div className="min-w-0">
+          <BriefSection variant="page" />
         </div>
-
-        <div className="order-1 flex min-h-[60vh] flex-col gap-4 lg:order-2 lg:h-full lg:min-h-0">
-          {/* Both shapes read the same conversation (ChatContext), so
-              opening the brief no longer throws it away. */}
-          {briefOpen ? (
-            <ChatSection variant="compact" />
-          ) : (
-            <div className="min-h-[520px] flex-1 lg:min-h-0">
-              <ChatSection />
-            </div>
-          )}
-          <BriefSection onOpenChange={setBriefOpen} />
-        </div>
-
-        <div className="order-3 h-[60vh] lg:h-full lg:min-h-0">
+        <div className="min-w-0 lg:sticky lg:top-6 lg:h-[calc(100vh-3rem)]">
           <CalendarSection onToggleFocus={() => onOpenPage("calendar")} />
         </div>
       </div>
@@ -76,7 +66,7 @@ function Greeting() {
           {now ? `Good ${part}${name ? `, ${name}` : ""}` : " "}
         </h1>
         <p className="mt-1 text-[15px] text-ink-muted">
-          Here&apos;s what&apos;s happening across your inbox and calendar.
+          Here&apos;s what needs you today.
         </p>
       </div>
       {now && (

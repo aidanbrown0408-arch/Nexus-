@@ -36,6 +36,25 @@ export type GoogleTokenRow = {
   updated_at?: string;
 };
 
+// Microsoft (Outlook) tokens. A table of its own rather than a provider
+// column on google_tokens — see MICROSOFT_PLAN.md. Both token columns hold
+// ciphertext from lib/crypto.ts. `refresh_token` is replaced on every
+// refresh, because Microsoft rotates it.
+export type MicrosoftTokenRow = {
+  user_id: string;
+  access_token: string;
+  refresh_token: string | null;
+  token_expiry: string | null;
+  scope: string | null;
+  account_email: string | null;
+  ms_user_id: string | null;
+  tenant_id: string | null;
+  // Outlook mail turned on (migrations/006-microsoft-mail.sql). Absent
+  // until that migration runs, which reads as off.
+  mail_enabled?: boolean;
+  updated_at?: string;
+};
+
 // Apple has no OAuth for iCloud Calendar, so what we store is the user's
 // Apple ID plus an app-specific password they generated themselves.
 // `app_password` holds the ciphertext from lib/crypto.ts, never the raw

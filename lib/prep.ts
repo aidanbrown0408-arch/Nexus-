@@ -12,6 +12,7 @@ import {
 } from "./profile";
 import { errorMessage } from "./supabase";
 import type { EventSummary } from "./events";
+import { linkColumns, type LinkableEvent } from "./event-link";
 
 // Prep checklists: the small set of things that have to be done *before*
 // an event, hanging off that event.
@@ -64,6 +65,21 @@ function toPrepItem(row: PrepItemRow): PrepItem {
     source: row.source ?? "event",
     sourceRef: row.source_ref ?? null,
     position: row.position,
+  };
+}
+
+// The to-do list's shape for a row: the item plus the event it hangs off,
+// if any. Every write that the Reminders list consumes returns this, so a
+// row can be re-rendered from the response without a reload.
+function toPrepTodo(row: PrepItemRow): PrepTodo {
+  return {
+    ...toPrepItem(row),
+    // Kept null rather than filled with a placeholder: the caption on a
+    // standalone row should say nothing, not "Untitled event".
+    eventSummary: row.event_key
+      ? row.event_summary?.trim() || "Untitled event"
+      : null,
+    eventStart: row.event_key ? row.event_start : null,
   };
 }
 
@@ -166,13 +182,7 @@ export async function listTodoItems(
   const { data, error } = await query;
   if (error) throw error;
 
-  const items = ((data ?? []) as PrepItemRow[]).map((row) => ({
-    ...toPrepItem(row),
-    // Kept null rather than filled with a placeholder: the caption on a
-    // standalone row should say nothing, not "Untitled event".
-    eventSummary: row.event_key ? row.event_summary?.trim() || "Untitled event" : null,
-    eventStart: row.event_start,
-  }));
+  const items = ((data ?? []) as PrepItemRow[]).map(toPrepTodo);
 
   // Sorted here, not in Postgres. The order that matters is by effective
   // date, and that's `due_at ?? event_start` — one expression across two
@@ -260,8 +270,24 @@ export async function createTask(
 
   if (error) throw error;
 
-  const row = data as PrepItemRow;
-  return { ...toPrepItem(row), eventSummary: null, eventStart: null };
+  return toPrepTodo(data as PrepItemRow);
+}
+
+// Where the next item on an event's checklist goes: after everything
+// already there. Two items added in the same second would otherwise sort
+// arbitrarily.
+async function nextPosition(userId: string, eventKey: string): Promise<number> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("prep_items")
+    .select("position")
+    .eq("user_id", userId)
+    .eq("event_key", eventKey)
+    .order("position", { ascending: false })
+    .limit(1);
+
+  if (error) throw error;
+  return ((data?.[0] as { position?: number })?.position ?? -1) + 1;
 }
 
 export async function createPrepItem(
@@ -269,21 +295,9 @@ export async function createPrepItem(
   event: PrepEventContext,
   title: string,
   origin: PrepOrigin
-): Promise<PrepItem> {
+): Promise<PrepTodo> {
   const supabase = getSupabaseAdmin();
-
-  // Append to the end of whatever's already there. Two items added in the
-  // same second would otherwise sort arbitrarily.
-  const { data: existing, error: countError } = await supabase
-    .from("prep_items")
-    .select("position")
-    .eq("user_id", userId)
-    .eq("event_key", event.key)
-    .order("position", { ascending: false })
-    .limit(1);
-
-  if (countError) throw countError;
-  const nextPosition = ((existing?.[0] as { position?: number })?.position ?? -1) + 1;
+  const position = await nextPosition(userId, event.key);
 
   const { data, error } = await supabase
     .from("prep_items")
@@ -295,13 +309,13 @@ export async function createPrepItem(
       title: title.slice(0, MAX_TITLE_LENGTH),
       origin,
       source: "event",
-      position: nextPosition,
+      position,
     })
     .select("*")
     .single();
 
   if (error) throw error;
-  return toPrepItem(data as PrepItemRow);
+  return toPrepTodo(data as PrepItemRow);
 }
 
 // Every write filters on user_id as well as id. The service role key
@@ -310,11 +324,46 @@ export async function createPrepItem(
 export async function updatePrepItem(
   userId: string,
   id: string,
-  patch: { done?: boolean; title?: string; dueAt?: string | null }
-): Promise<PrepItem | null> {
+  patch: {
+    done?: boolean;
+    title?: string;
+    dueAt?: string | null;
+    // Link to this event, or null to unlink. See lib/event-link for what
+    // that does to the due date.
+    event?: LinkableEvent | null;
+  }
+): Promise<PrepTodo | null> {
   const supabase = getSupabaseAdmin();
 
   const update: Partial<PrepItemRow> = { updated_at: new Date().toISOString() };
+
+  if (patch.event !== undefined) {
+    // Unlinking needs the row's current dates to keep it in place, so
+    // this is the one patch that reads before it writes.
+    const { data: current, error: readError } = await supabase
+      .from("prep_items")
+      .select("due_at, event_start, event_key")
+      .eq("user_id", userId)
+      .eq("id", id)
+      .maybeSingle();
+    if (readError) throw readError;
+    if (!current) return null;
+
+    const columns = linkColumns(
+      current as { due_at: string | null; event_start: string | null },
+      patch.event
+    );
+    if (!columns) throw new Error("Can't link to an event with no key or start");
+    Object.assign(update, columns);
+
+    // Moving onto a checklist puts it at the end of that checklist, not
+    // at position 0 above everything the user already ordered.
+    const currentKey = (current as { event_key: string | null }).event_key;
+    if (columns.event_key && columns.event_key !== currentKey) {
+      update.position = await nextPosition(userId, columns.event_key);
+    }
+  }
+
   if (typeof patch.done === "boolean") update.done = patch.done;
   if (typeof patch.title === "string") {
     update.title = patch.title.slice(0, MAX_TITLE_LENGTH);
@@ -333,7 +382,7 @@ export async function updatePrepItem(
     .maybeSingle();
 
   if (error) throw error;
-  return data ? toPrepItem(data as PrepItemRow) : null;
+  return data ? toPrepTodo(data as PrepItemRow) : null;
 }
 
 export async function deletePrepItem(
@@ -429,6 +478,7 @@ function isPrepList(value: unknown): value is { items: string[] } {
 // them is the caller's job, so a model failure can't leave half a
 // checklist behind.
 export async function draftPrepTitles(
+  userId: string,
   event: EventSummary,
   relatedEmails: RelatedEmail[],
   profile: UserProfileRow | null = null
@@ -436,6 +486,7 @@ export async function draftPrepTitles(
   const timeZone = resolveTimezone(profile?.timezone);
 
   const output = await generateStructured({
+    usage: { userId, feature: "prep" },
     model: PREP_MODEL,
     max_tokens: 4096,
     effort: "low",
@@ -513,7 +564,7 @@ export async function generatePrepItems(
     console.error("Prep: profile unavailable", errorMessage(err));
   }
 
-  const titles = await draftPrepTitles(event, relatedEmails, profile);
+  const titles = await draftPrepTitles(userId, event, relatedEmails, profile);
 
   await clearUntouchedSuggestions(userId, event.key);
 

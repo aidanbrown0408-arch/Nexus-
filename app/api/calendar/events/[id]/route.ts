@@ -18,6 +18,22 @@ import {
   snapshotAppleEvent,
   updateAppleEvent,
 } from "@/lib/apple";
+import {
+  CALENDARS_READWRITE_SCOPE,
+  getMicrosoftClientForUser,
+  hasScope as hasMicrosoftScope,
+  isMicrosoftAuthFailure,
+  microsoftFailureResponse,
+  type MicrosoftClient,
+} from "@/lib/microsoft";
+import {
+  deleteOutlookEvent,
+  outlookGuestImpact,
+  snapshotOutlookEvent,
+  updateOutlookEvent,
+} from "@/lib/outlook";
+import { GraphError } from "@/lib/graph";
+import { getProfile } from "@/lib/profile";
 import { logAction } from "@/lib/actions";
 import { errorMessage } from "@/lib/supabase";
 
@@ -28,6 +44,82 @@ type Context = { params: Promise<{ id: string }> };
 
 const MAX_SUMMARY = 200;
 const MAX_TEXT = 2000;
+
+// The Microsoft connection for a write, or the response explaining why
+// there isn't a usable one.
+async function microsoftWriter(
+  userId: string
+): Promise<{ client: MicrosoftClient } | { response: NextResponse }> {
+  const client = await getMicrosoftClientForUser(userId);
+  if (!client) {
+    return {
+      response: NextResponse.json(
+        { error: "Microsoft not connected", code: "not_connected" },
+        { status: 400 }
+      ),
+    };
+  }
+  if (!hasMicrosoftScope(client.scope, CALENDARS_READWRITE_SCOPE)) {
+    return {
+      response: NextResponse.json(
+        {
+          error: "Nexus needs permission to change your Outlook calendar.",
+          code: "scope_missing",
+        },
+        { status: 403 }
+      ),
+    };
+  }
+  return { client };
+}
+
+function outlookFailure(err: unknown, verb: "delete" | "change", fallback: string) {
+  if (isMicrosoftAuthFailure(err)) {
+    const { body, status } = microsoftFailureResponse(err, fallback);
+    return NextResponse.json(body, { status });
+  }
+  if (err instanceof GraphError && err.status === 403) {
+    return NextResponse.json(
+      {
+        error: `Outlook won't let this account ${verb} that event${
+          err.message ? `: ${err.message}` : "."
+        }`,
+        code: "forbidden",
+      },
+      { status: 403 }
+    );
+  }
+  if (err instanceof GraphError && (err.status === 404 || err.status === 410)) {
+    return NextResponse.json(
+      { error: "That event is no longer there.", code: "not_found" },
+      { status: 404 }
+    );
+  }
+  return NextResponse.json(
+    { error: fallback, code: verb === "delete" ? "delete_failed" : "update_failed" },
+    { status: 503 }
+  );
+}
+
+// Outlook emails a meeting's guests whenever its organizer changes or
+// deletes it, and Graph offers no way to stop that. Google's routes make
+// notifying an explicit opt-in; here it can't be opted out of, so it has
+// to be explicitly *acknowledged* instead. The dialog sends
+// acknowledgeNotify after showing "Outlook will email your N guests".
+// Anything that skipped the dialog gets this answer rather than a
+// cancellation going out.
+function guestsWouldBeNotified(guestCount: number, verb: "delete" | "change") {
+  return NextResponse.json(
+    {
+      error: `Outlook will email ${guestCount} guest${
+        guestCount === 1 ? "" : "s"
+      } if you ${verb} this meeting, and that can't be turned off. Confirm to go ahead.`,
+      code: "guests_will_be_notified",
+      guestCount,
+    },
+    { status: 409 }
+  );
+}
 
 // Delete one calendar event, Google or Apple.
 //
@@ -49,8 +141,82 @@ export async function DELETE(request: NextRequest, context: Context) {
   }
 
   const url = new URL(request.url);
-  const source = url.searchParams.get("source") === "apple" ? "apple" : "google";
+  // Explicit per service. This used to be `=== "apple" ? "apple" :
+  // "google"`, under which any other value — a third service included —
+  // was quietly treated as Google.
+  const rawSource = url.searchParams.get("source");
+  const source =
+    rawSource === "apple" || rawSource === "microsoft" ? rawSource : "google";
+  if (rawSource && rawSource !== source) {
+    return NextResponse.json({ error: "Unknown calendar type." }, { status: 400 });
+  }
   const notifyGuests = url.searchParams.get("notifyGuests") === "true";
+
+  // --- Microsoft ------------------------------------------------------------
+  if (source === "microsoft") {
+    const calendarId = url.searchParams.get("calendarId");
+    const seriesId = url.searchParams.get("seriesId");
+    const scope = url.searchParams.get("scope") === "series" ? "series" : "one";
+    const targetId = scope === "series" && seriesId ? seriesId : params.id;
+    const acknowledged = url.searchParams.get("acknowledgeNotify") === "true";
+
+    if (!calendarId) {
+      return NextResponse.json(
+        {
+          error: "Nexus doesn't know which Outlook calendar that event is on.",
+          code: "unsupported_source",
+        },
+        { status: 422 }
+      );
+    }
+
+    try {
+      const writer = await microsoftWriter(userId);
+      if ("response" in writer) return writer.response;
+      const { client } = writer;
+
+      const snapshot = await snapshotOutlookEvent(client, calendarId, targetId);
+      if (!snapshot) {
+        return NextResponse.json({ ok: true, alreadyGone: true });
+      }
+
+      const guestCount = snapshot.attendees.length;
+      const notifies = snapshot.isOrganizer && guestCount > 0;
+      if (notifies && !acknowledged) {
+        return guestsWouldBeNotified(guestCount, "delete");
+      }
+
+      await deleteOutlookEvent(client, calendarId, targetId);
+
+      const what =
+        scope === "series" && seriesId
+          ? `the whole "${snapshot.summary}" series`
+          : `"${snapshot.summary}"`;
+      const action = await logAction(userId, {
+        kind: "event_delete",
+        summary: notifies
+          ? `Deleted ${what} from Outlook (${guestCount} guest${
+              guestCount === 1 ? "" : "s"
+            }, notified by Outlook)`
+          : guestCount > 0
+            ? `Removed ${what} from your Outlook calendar (you were a guest)`
+            : `Deleted ${what} from your Outlook calendar`,
+        target: { snapshot: JSON.stringify(snapshot), source: "microsoft" },
+        undo: "restore_event",
+      });
+
+      return NextResponse.json({
+        ok: true,
+        actionId: action?.id ?? null,
+        guestsNotified: notifies,
+        deletedSeries: scope === "series" && Boolean(seriesId),
+        seriesId: scope === "series" ? seriesId : null,
+      });
+    } catch (err) {
+      console.error("Outlook event delete failed", errorMessage(err));
+      return outlookFailure(err, "delete", "Couldn't delete that Outlook event.");
+    }
+  }
 
   // --- Apple --------------------------------------------------------------
   if (source === "apple") {
@@ -297,7 +463,11 @@ export async function PATCH(request: NextRequest, context: Context) {
       { status: 400 }
     );
   }
-  if (body.source !== "google" && body.source !== "apple") {
+  if (
+    body.source !== "google" &&
+    body.source !== "apple" &&
+    body.source !== "microsoft"
+  ) {
     return NextResponse.json(
       { error: "Unknown calendar type." },
       { status: 400 }
@@ -318,6 +488,85 @@ export async function PATCH(request: NextRequest, context: Context) {
   const invalid = validateEventTimes(start, end, allDay);
   if (invalid) {
     return NextResponse.json({ error: invalid }, { status: 422 });
+  }
+
+  // --- Microsoft ------------------------------------------------------------
+  if (source === "microsoft") {
+    const calendarId = typeof body.calendarId === "string" ? body.calendarId : "";
+    if (!calendarId) {
+      return NextResponse.json(
+        { error: "Nexus doesn't know which Outlook calendar that event is on." },
+        { status: 422 }
+      );
+    }
+
+    try {
+      const writer = await microsoftWriter(userId);
+      if ("response" in writer) return writer.response;
+      const { client } = writer;
+
+      const impact = await outlookGuestImpact(client, calendarId, params.id);
+      if (!impact) {
+        return NextResponse.json(
+          { error: "That event is no longer there.", code: "not_found" },
+          { status: 404 }
+        );
+      }
+      // A guest can't move someone else's meeting — Outlook would at best
+      // change only their own copy, which then disagrees with everyone
+      // else's. Same answer Google gives as forbiddenForNonOrganizer.
+      if (!impact.isOrganizer && impact.guestCount > 0) {
+        return NextResponse.json(
+          {
+            error:
+              "You're a guest on this meeting, not the organizer, so Outlook won't let Nexus change it.",
+            code: "forbidden",
+          },
+          { status: 403 }
+        );
+      }
+      if (impact.guestCount > 0 && body.acknowledgeNotify !== true) {
+        return guestsWouldBeNotified(impact.guestCount, "change");
+      }
+
+      const timeZone = await getProfile(userId)
+        .then((p) => p?.timezone ?? null)
+        .catch(() => null);
+
+      const event = await updateOutlookEvent(client, calendarId, params.id, {
+        summary,
+        start,
+        end,
+        allDay,
+        location,
+        description,
+        timeZone,
+      });
+
+      const action = await logAction(userId, {
+        kind: "event_update",
+        summary:
+          impact.guestCount > 0
+            ? `Updated "${event.summary}" on Outlook (${impact.guestCount} guest${
+                impact.guestCount === 1 ? "" : "s"
+              } notified by Outlook)`
+            : `Updated "${event.summary}" on your Outlook calendar`,
+        target: { eventId: event.id, calendarId, source: "microsoft" },
+        undo: "none",
+      });
+
+      return NextResponse.json({
+        event,
+        actionId: action?.id ?? null,
+        guestsNotified: impact.guestCount > 0,
+        // A Teams meeting's body holds its join link; the description
+        // edit was left out rather than risk removing it.
+        descriptionSkipped: event.bodySkipped,
+      });
+    } catch (err) {
+      console.error("Outlook event update failed", errorMessage(err));
+      return outlookFailure(err, "change", "Couldn't update that Outlook event.");
+    }
   }
 
   // --- Apple ----------------------------------------------------------------

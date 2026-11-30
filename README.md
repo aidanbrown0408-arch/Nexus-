@@ -1,6 +1,7 @@
 # Nexus
 
-An AI executive assistant for Gmail and Google/iCloud Calendar. It writes a
+An AI executive assistant for Gmail, Outlook, and Google/Outlook/iCloud
+Calendar — one brief and one inbox across whichever you connect. It writes a
 morning brief, answers questions about your mail and schedule, drafts
 replies, tidies the inbox, sets up filters, manages events and keeps a
 reminders list — by text or voice. Every change it makes is logged with an
@@ -11,7 +12,8 @@ undo, and it never sends email on its own.
 - **Next.js 16** (App Router, Turbopack) · **React 19** · Tailwind CSS 3
 - **Clerk 7** for sign-in · **Supabase** (Postgres) for storage
 - **Claude Sonnet 5.5** via the Anthropic SDK
-- Google APIs (Gmail, Calendar, People) · CalDAV for iCloud
+- Google APIs (Gmail, Calendar, People) · Microsoft Graph (Outlook mail and
+  calendar) · CalDAV for iCloud
 - Resend for the scheduled brief email · ElevenLabs or OpenAI for voice
 - Hosted on **Vercel** (Node.js ≥ 20.9)
 

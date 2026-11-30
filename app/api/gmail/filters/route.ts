@@ -1,19 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import {
-  getAuthorizedClientForUser,
-  hasScope,
-  GMAIL_MODIFY_SCOPE,
-  GMAIL_SETTINGS_SCOPE,
-} from "@/lib/google";
-import {
-  createTrashFilter,
   criteriaAreUsable,
   describeCriteria,
-  listFilters,
-  trashMatching,
   type FilterCriteria,
 } from "@/lib/filters";
+import { filterTargets, readRequestedMailboxes } from "@/lib/mail/filter-targets";
+import { MAILBOX_LABEL, type MailFilter, type MailProviderId } from "@/lib/mail/types";
 import { rejectDangerousCriteria } from "@/lib/filter-parse";
 import { actionTarget, logAction } from "@/lib/actions";
 import { errorMessage } from "@/lib/supabase";
@@ -39,25 +32,20 @@ export async function GET() {
   }
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
-      return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
-        { status: 400 }
-      );
-    }
-    if (!hasScope(client.credentials.scope, GMAIL_SETTINGS_SCOPE)) {
-      return NextResponse.json(
-        {
-          error: "Nexus needs permission to manage your Gmail filters.",
-          code: "scope_missing",
-        },
-        { status: 403 }
-      );
+    const targets = await filterTargets(userId, null);
+    if (!targets.ok) {
+      return NextResponse.json(targets.body, { status: targets.status });
     }
 
-    const filters = await listFilters(client);
-    return NextResponse.json({ filters });
+    // Every mailbox's rules, each tagged with where it lives so removing
+    // one goes to the right place.
+    const lists = await Promise.all(
+      targets.mailboxes.map(async (mailbox) =>
+        (await mailbox.listFilters()).map((f) => ({ ...f, mailbox: mailbox.provider }))
+      )
+    );
+    const filters = lists.flat();
+    return NextResponse.json({ filters, mailboxes: targets.mailboxes.map((m) => m.provider) });
   } catch (err) {
     console.error("Filter list failed", errorMessage(err));
     return NextResponse.json(
@@ -81,12 +69,15 @@ export async function POST(request: NextRequest) {
   let criteria: FilterCriteria;
   let label: string;
   let sweepExisting = false;
+  let requested: ReturnType<typeof readRequestedMailboxes> = null;
   try {
     const body = (await request.json()) as {
       criteria?: unknown;
       label?: unknown;
       sweepExisting?: unknown;
+      mailboxes?: unknown;
     };
+    requested = readRequestedMailboxes(body.mailboxes);
     if (!body.criteria || typeof body.criteria !== "object") {
       return NextResponse.json(
         { error: "criteria is required" },
@@ -115,83 +106,104 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
-      return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
-        { status: 400 }
-      );
+    const targets = await filterTargets(userId, requested);
+    if (!targets.ok) {
+      return NextResponse.json(targets.body, { status: targets.status });
     }
-    if (!hasScope(client.credentials.scope, GMAIL_SETTINGS_SCOPE)) {
-      return NextResponse.json(
-        {
-          error: "Nexus needs permission to manage your Gmail filters.",
-          code: "scope_missing",
-        },
-        { status: 403 }
-      );
-    }
-    if (sweepExisting && !hasScope(client.credentials.scope, GMAIL_MODIFY_SCOPE)) {
-      return NextResponse.json(
-        {
-          error: "Nexus needs permission to move existing mail to Trash.",
-          code: "scope_missing",
-        },
-        { status: 403 }
-      );
-    }
-
-    const filter = await createTrashFilter(client, criteria);
-    const description = describeCriteria(criteria);
-
-    const filterAction = await logAction(userId, {
-      kind: "filter",
-      summary: `Created a rule sending new mail ${description} to Trash — "${label}"`,
-      target: { filterId: filter.id },
-      undo: "remove_filter",
-    });
-
-    // The sweep is its own action with its own log row carrying the ids
-    // it moved. Undoing it restores exactly those messages rather than
-    // everything currently sitting in Trash.
-    let swept: string[] = [];
-    let sweepActionId: string | null = null;
-    let sweepRemaining = 0;
-
     if (sweepExisting) {
-      const result = await trashMatching(client, criteria);
-      swept = result.ids;
-      // What's left behind after one page. Reported so the log entry and
-      // the card can both say "200 of about 1,400" — a user told the
-      // backlog is cleared when 1,200 remain will find out the hard way.
-      sweepRemaining = result.truncated
-        ? Math.max(0, result.totalMatched - swept.length)
-        : 0;
-
-      if (swept.length) {
-        const sweepAction = await logAction(userId, {
-          kind: "trash",
-          summary:
-            `Moved ${swept.length} existing message${
-              swept.length === 1 ? "" : "s"
-            } ${description} to Trash` +
-            (sweepRemaining
-              ? ` (about ${sweepRemaining} more still match)`
-              : ""),
-          target: actionTarget.messages(swept),
-          undo: "untrash",
-        });
-        sweepActionId = sweepAction?.id ?? null;
+      const cannotMove = targets.mailboxes.find((m) => !m.capabilities().modify);
+      if (cannotMove) {
+        return NextResponse.json(
+          {
+            error: "Nexus needs permission to move existing mail to Trash.",
+            code: "scope_missing",
+          },
+          { status: 403 }
+        );
       }
     }
 
+    const description = describeCriteria(criteria);
+    const several = targets.mailboxes.length > 1;
+    const results: {
+      mailbox: MailProviderId;
+      filter: MailFilter;
+      sweptCount: number;
+      sweepRemaining: number;
+      actionId: string | null;
+      sweepActionId: string | null;
+    }[] = [];
+
+    // One mailbox at a time, each its own rule and its own log rows.
+    for (const mailbox of targets.mailboxes) {
+      const where = several ? ` in ${MAILBOX_LABEL[mailbox.provider]}` : "";
+      const trashWord = mailbox.provider === "google" ? "Trash" : "Deleted Items";
+      const filter = await mailbox.createTrashFilter(criteria);
+
+      const filterAction = await logAction(userId, {
+        kind: "filter",
+        summary: `Created a rule sending new mail ${description} to ${trashWord}${where} — "${label}"`,
+        target: {
+          filterId: filter.id,
+          ...(mailbox.provider === "microsoft" ? { provider: "microsoft" } : {}),
+        },
+        undo: "remove_filter",
+      });
+
+      // The sweep is its own action with its own log row carrying the ids
+      // it moved. Undoing it restores exactly those messages rather than
+      // everything currently sitting in Trash.
+      let swept: string[] = [];
+      let sweepActionId: string | null = null;
+      let sweepRemaining = 0;
+
+      if (sweepExisting) {
+        const result = await mailbox.trashMatching(criteria);
+        swept = result.ids;
+        // What's left behind after one page. Reported so the log entry and
+        // the card can both say "200 of about 1,400" — a user told the
+        // backlog is cleared when 1,200 remain will find out the hard way.
+        sweepRemaining = result.truncated
+          ? Math.max(0, result.totalMatched - swept.length)
+          : 0;
+
+        if (swept.length) {
+          const sweepAction = await logAction(userId, {
+            kind: "trash",
+            summary:
+              `Moved ${swept.length} existing message${
+                swept.length === 1 ? "" : "s"
+              } ${description} to ${trashWord}${where}` +
+              (sweepRemaining
+                ? ` (about ${sweepRemaining} more still match)`
+                : ""),
+            target: { ...actionTarget.messages(swept), ...result.undo },
+            undo: "untrash",
+          });
+          sweepActionId = sweepAction?.id ?? null;
+        }
+      }
+
+      results.push({
+        mailbox: mailbox.provider,
+        filter,
+        sweptCount: swept.length,
+        sweepRemaining,
+        actionId: filterAction?.id ?? null,
+        sweepActionId,
+      });
+    }
+
+    const first = results[0];
     return NextResponse.json({
-      filter,
+      // The first mailbox's result, where a single-mailbox client reads it.
+      filter: first.filter,
       label,
-      sweptCount: swept.length,
-      sweepRemaining,
-      actionId: filterAction?.id ?? null,
-      sweepActionId,
+      sweptCount: results.reduce((n, r) => n + r.sweptCount, 0),
+      sweepRemaining: results.reduce((n, r) => n + r.sweepRemaining, 0),
+      actionId: first.actionId,
+      sweepActionId: first.sweepActionId,
+      results,
     });
   } catch (err) {
     console.error("Filter create failed", errorMessage(err));
