@@ -95,8 +95,8 @@ export default function LandingPage({
               </div>
 
               <p className="mt-6 max-w-[46ch] text-[13.5px] leading-relaxed text-ink-ghost">
-                Connects to Gmail and Google Calendar, and to iCloud Calendar
-                if you use it. No card needed to start.
+                Connects to Gmail and Google Calendar, plus Outlook and iCloud
+                calendars if you use them. No card needed to start.
               </p>
             </div>
 
