@@ -52,9 +52,28 @@ export const USER_READ_SCOPE = "User.Read";
 // accordingly.
 export const CALENDARS_READWRITE_SCOPE = "Calendars.ReadWrite";
 
-// Every Microsoft scope asked for at connect time. Least privilege: no
-// mail scopes yet — Prompt 2 adds them through incremental consent
-// rather than asking for them before there's a feature to use them.
+// Mail, asked for only when the user turns mail on for their Microsoft
+// account (incremental consent), so someone who connected for the
+// calendar never sees a mail consent screen.
+//
+// Read the user's mail, save reply drafts, move messages (Archive,
+// Deleted Items, and back again for undo) and set categories. Mail.Read
+// can't create a draft or move anything, and Graph has no narrower
+// "drafts only" or "move only" delegated permission. It does NOT allow
+// sending: that's Mail.Send, which Nexus never requests.
+export const MAIL_READWRITE_SCOPE = "Mail.ReadWrite";
+// Create, list and delete inbox rules (Graph's messageRules require it)
+// and add a category to the user's master list so a new one shows up in
+// Outlook's own UI. MailboxSettings.Read can't write rules.
+export const MAILBOX_SETTINGS_READWRITE_SCOPE = "MailboxSettings.ReadWrite";
+
+// Never requested, on purpose: Mail.Send (Nexus never sends),
+// Mail.ReadWrite.Shared (other people's mailboxes), and any application
+// (app-only) permission — every scope here is delegated.
+export const MICROSOFT_MAIL_SCOPES = [MAIL_READWRITE_SCOPE, MAILBOX_SETTINGS_READWRITE_SCOPE];
+
+// Every Microsoft scope asked for at connect time when mail is off.
+// Least privilege: no mail scopes until there's a reason to use them.
 export const MICROSOFT_SCOPES = [
   OPENID_SCOPE,
   PROFILE_SCOPE,
@@ -68,6 +87,21 @@ export const MICROSOFT_SCOPES = [
 // the connection to be complete. The OIDC scopes and offline_access
 // aren't reliably echoed back, so they aren't checked here.
 export const MICROSOFT_REQUIRED_SCOPES = [USER_READ_SCOPE, CALENDARS_READWRITE_SCOPE];
+
+/** The scopes to ask for: the calendar set, plus mail when it's on. */
+export function scopesFor(mail: boolean): string[] {
+  return mail ? [...MICROSOFT_SCOPES, ...MICROSOFT_MAIL_SCOPES] : MICROSOFT_SCOPES;
+}
+
+/**
+ * The scope set this user's grant was made for, judged from what was
+ * granted. Used on refresh, so a token refresh asks for exactly what the
+ * user agreed to — never narrower (which would silently switch mail off)
+ * and never wider (which would fail).
+ */
+export function scopesForGrant(storedScope: string | null | undefined): string[] {
+  return scopesFor(hasScope(storedScope, MAIL_READWRITE_SCOPE));
+}
 
 const GRAPH_RESOURCE_PREFIX = "https://graph.microsoft.com/";
 
@@ -162,22 +196,36 @@ export function buildAuthorizeUrl(params: {
 
 // The state cookie's value, and reading it back. Kept here so the
 // connect and callback routes can't disagree about the format.
-export function encodeOAuthState(nonce: string, verifier: string, userId: string): string {
-  return `${nonce}:${verifier}:${userId}`;
+//
+// Format: `nonce[.mail]:verifier:userId`. The optional `.mail` says this
+// consent asked for mail too, so the callback redeems the code for the
+// same scopes it asked for. It rides on the nonce segment because the
+// nonce and verifier are base64url (no "." and no ":"), while the Clerk
+// id is everything after the second colon and may contain anything.
+export function encodeOAuthState(
+  nonce: string,
+  verifier: string,
+  userId: string,
+  options: { mail?: boolean } = {}
+): string {
+  return `${nonce}${options.mail ? ".mail" : ""}:${verifier}:${userId}`;
 }
 
 export function decodeOAuthState(
   stored: string
-): { nonce: string; verifier: string; userId: string } | null {
-  // The nonce and verifier are base64url (no colons); the Clerk id is
-  // everything after the second colon.
+): { nonce: string; verifier: string; userId: string; mail?: true } | null {
   const first = stored.indexOf(":");
   const second = first === -1 ? -1 : stored.indexOf(":", first + 1);
   if (first <= 0 || second <= first + 1 || second === stored.length - 1) return null;
+  let nonce = stored.slice(0, first);
+  const mail = nonce.endsWith(".mail");
+  if (mail) nonce = nonce.slice(0, -".mail".length);
+  if (!nonce || nonce.includes(".")) return null;
   return {
-    nonce: stored.slice(0, first),
+    nonce,
     verifier: stored.slice(first + 1, second),
     userId: stored.slice(second + 1),
+    ...(mail ? { mail: true as const } : {}),
   };
 }
 
@@ -300,7 +348,8 @@ async function postToken(form: Record<string, string>): Promise<MicrosoftTokenRe
 
 export async function exchangeCode(
   code: string,
-  codeVerifier: string
+  codeVerifier: string,
+  scopes: string[] = MICROSOFT_SCOPES
 ): Promise<MicrosoftTokenResponse> {
   const { clientId, clientSecret, redirectUri } = getMicrosoftConfig();
   return postToken({
@@ -310,7 +359,7 @@ export async function exchangeCode(
     code,
     redirect_uri: redirectUri,
     code_verifier: codeVerifier,
-    scope: MICROSOFT_SCOPES.join(" "),
+    scope: scopes.join(" "),
   });
 }
 
@@ -352,6 +401,62 @@ export function readIdTokenClaims(idToken: string | undefined): Record<string, u
 // banner in front of every Google-only user.
 function isMissingTable(error: { code?: string } | null): boolean {
   return error?.code === "42P01" || error?.code === "PGRST205";
+}
+
+// A column that isn't there yet — migration 006 not run. Mail reads as
+// off rather than failing, so calendar keeps working in the meantime.
+function isMissingColumn(error: { code?: string; message?: string } | null): boolean {
+  return (
+    error?.code === "42703" ||
+    error?.code === "PGRST204" ||
+    /column .*mail_enabled/i.test(error?.message ?? "")
+  );
+}
+
+const MAIL_STATE_CACHE_MS = 60_000;
+
+export type MicrosoftMailState = {
+  // The user turned Outlook mail on in Nexus.
+  enabled: boolean;
+  // Microsoft granted Mail.ReadWrite. Both are needed to read mail.
+  granted: boolean;
+  // MailboxSettings.ReadWrite, for inbox rules.
+  rulesGranted: boolean;
+};
+
+/** Whether Outlook mail is on for this user. Never throws on a missing migration. */
+export function getMicrosoftMailState(userId: string): Promise<MicrosoftMailState> {
+  // Under the client's cache prefix, so forgetMicrosoftClient (connect,
+  // disconnect) clears it too.
+  return cached(`${cacheKeys.microsoftClient(userId)}:mail`, MAIL_STATE_CACHE_MS, async () => {
+    const off = { enabled: false, granted: false, rulesGranted: false };
+    const { data, error } = await getSupabaseAdmin()
+      .from("microsoft_tokens")
+      .select("mail_enabled, scope")
+      .eq("user_id", userId)
+      .maybeSingle<Pick<MicrosoftTokenRow, "mail_enabled" | "scope">>();
+    if (isMissingTable(error) || isMissingColumn(error)) return off;
+    if (error) throw error;
+    if (!data) return off;
+    return {
+      enabled: data.mail_enabled === true,
+      granted: hasScope(data.scope, MAIL_READWRITE_SCOPE),
+      rulesGranted: hasScope(data.scope, MAILBOX_SETTINGS_READWRITE_SCOPE),
+    };
+  });
+}
+
+/** Turn Outlook mail on or off. Throws if migration 006 hasn't run. */
+export async function setMicrosoftMailEnabled(userId: string, enabled: boolean): Promise<void> {
+  const { error } = await getSupabaseAdmin()
+    .from("microsoft_tokens")
+    .update({ mail_enabled: enabled, updated_at: new Date().toISOString() })
+    .eq("user_id", userId);
+  if (isMissingColumn(error)) {
+    throw new Error("Outlook mail needs migrations/006-microsoft-mail.sql to be run first.");
+  }
+  if (error) throw error;
+  forgetMicrosoftClient(userId);
 }
 
 export type MicrosoftAccount = { email: string | null; msUserId: string | null; tenantId: string | null };
@@ -533,7 +638,9 @@ async function loadMicrosoftClient(userId: string): Promise<MicrosoftClient | nu
 
   let tokens: MicrosoftTokenResponse;
   try {
-    tokens = await refreshTokens(storedRefresh);
+    // Asks for exactly what this user granted — with mail if they turned
+    // it on — so a refresh never quietly drops mail access.
+    tokens = await refreshTokens(storedRefresh, scopesForGrant(scope));
   } catch (err) {
     if (isMicrosoftAuthFailure(err)) {
       const reason = err instanceof MicrosoftTokenError ? err.error : "invalid_grant";

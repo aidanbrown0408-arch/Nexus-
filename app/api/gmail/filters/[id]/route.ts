@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { getAuthorizedClientForUser, hasScope, GMAIL_SETTINGS_SCOPE } from "@/lib/google";
-import { deleteFilter } from "@/lib/filters";
+import { getMailboxForId } from "@/lib/mail/registry";
 import { logAction } from "@/lib/actions";
 import { errorMessage } from "@/lib/supabase";
 
@@ -21,31 +20,39 @@ export async function DELETE(_request: NextRequest, context: Context) {
   }
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
+    // The filter id says which mailbox it belongs to.
+    const mailbox = await getMailboxForId(userId, params.id);
+    if (!mailbox) {
       return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
+        { error: `${mailbox === null && params.id.startsWith("ol:") ? "Outlook" : "Gmail"} not connected`, code: "not_connected" },
         { status: 400 }
       );
     }
-    if (!hasScope(client.credentials.scope, GMAIL_SETTINGS_SCOPE)) {
+    if (!mailbox.capabilities().filters) {
       return NextResponse.json(
         {
-          error: "Nexus needs permission to manage your Gmail filters.",
+          error:
+            mailbox.provider === "google"
+              ? "Nexus needs permission to manage your Gmail filters."
+              : "Nexus needs permission to manage your Outlook rules.",
           code: "scope_missing",
         },
         { status: 403 }
       );
     }
 
-    await deleteFilter(client, params.id);
+    await mailbox.deleteFilter(params.id);
 
     // Logged like anything else: removing a rule changes what happens to
     // the user's mail, so it belongs in the same history as creating one.
     await logAction(userId, {
       kind: "filter",
-      summary: "Turned off a Gmail filter",
-      target: { filterId: params.id },
+      summary:
+        mailbox.provider === "google" ? "Turned off a Gmail filter" : "Turned off an Outlook rule",
+      target: {
+        filterId: params.id,
+        ...(mailbox.provider === "microsoft" ? { provider: "microsoft" } : {}),
+      },
       undo: "none",
     });
 

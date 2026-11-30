@@ -37,6 +37,9 @@ export default function DraftReply({
   // still there after a Discard.
   autoStart?: boolean;
 }) {
+  // Outlook message ids carry an "ol:" prefix (lib/mail/types.ts).
+  const outlook = messageId.startsWith("ol:");
+  const mailboxName = outlook ? "Outlook" : "Gmail";
   const [state, setState] = useState<State>(
     autoStart ? { kind: "drafting" } : { kind: "idle" }
   );
@@ -120,7 +123,7 @@ export default function DraftReply({
       <div className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/50 p-3">
         <div className="flex items-baseline justify-between gap-3">
           <p className="text-xs font-medium text-indigo-900">
-            Draft saved to Gmail
+            Draft saved to {mailboxName}
           </p>
           <p className="truncate text-xs text-indigo-700" title={draft.to}>
             To {draft.to}
@@ -144,7 +147,7 @@ export default function DraftReply({
             rel="noreferrer"
             className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
           >
-            Open in Gmail
+            Open in {mailboxName}
           </a>
           <button
             type="button"
@@ -168,8 +171,11 @@ export default function DraftReply({
         <p className="mb-2 rounded-xl bg-red-50 px-2.5 py-1.5 text-xs text-red-800">
           {state.message}{" "}
           {state.needsReconnect && (
-            <a href="/api/google/connect" className="font-medium underline">
-              Reconnect Gmail
+            <a
+              href={outlook ? "/api/microsoft/connect?mail=1" : "/api/google/connect"}
+              className="font-medium underline"
+            >
+              Reconnect {mailboxName}
             </a>
           )}
         </p>

@@ -18,6 +18,8 @@ type EmailSummary = {
   snippet: string;
   date: string;
   unread: boolean;
+  // "microsoft" for Outlook mail; absent for Gmail.
+  provider?: "google" | "microsoft";
 };
 
 const INBOX_SNAPSHOT = "inbox";
@@ -97,6 +99,10 @@ export default function GmailSection({
     snapshot ? { kind: "connected" } : { kind: "loading" }
   );
   const [messages, setMessages] = useState<EmailSummary[]>(() => snapshot ?? []);
+  // Rows say which inbox they're from only when there are two.
+  const twoMailboxes =
+    messages.some((m) => m.provider === "microsoft") &&
+    messages.some((m) => m.provider !== "microsoft");
   // Mirrors the list as it changes, archives included, so a return
   // never flashes a message that was already dealt with.
   useEffect(() => {
@@ -104,6 +110,9 @@ export default function GmailSection({
     else if (status.kind !== "loading" && status.kind !== "error") dropSnapshot(INBOX_SNAPSHOT);
   }, [status, messages]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  // Mailboxes that are connected but couldn't be read just now; the other
+  // mailbox's mail still shows.
+  const [unavailable, setUnavailable] = useState<string[]>([]);
   const [messagesError, setMessagesError] = useState<string | null>(null);
   // Which row is expanded into the reading pane. One at a time — a full
   // email is tall, and a list of open ones is a worse way to read an inbox
@@ -143,8 +152,9 @@ export default function GmailSection({
         }
         throw new Error(body?.error ?? "Failed to load emails");
       }
-      const body = (await res.json()) as { messages: EmailSummary[] };
+      const body = (await res.json()) as { messages: EmailSummary[]; unavailable?: string[] };
       setMessages(body.messages ?? []);
+      setUnavailable(body.unavailable ?? []);
       setStatus({ kind: "connected" });
     } catch (err) {
       const message =
@@ -337,6 +347,11 @@ export default function GmailSection({
                 {messagesError}
               </p>
             )}
+            {unavailable.length > 0 && (
+              <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                {unavailable.join(" and ")} unavailable right now — showing your other inbox.
+              </p>
+            )}
 
             {loadingMessages && messages.length === 0 ? (
               <EmailListSkeleton />
@@ -348,6 +363,7 @@ export default function GmailSection({
               <ul className="flex flex-col divide-y divide-line-soft">
                 {messages.map((msg) => {
                   const open = openId === msg.id;
+                  const isOutlook = msg.provider === "microsoft";
                   const tint = AVATAR_TINTS[avatarTint(msg.fromEmail || msg.from)];
                   return (
                     <li
@@ -385,6 +401,11 @@ export default function GmailSection({
                             >
                               {msg.from}
                             </p>
+                            {twoMailboxes && (
+                              <span className="shrink-0 rounded bg-surface-muted px-1.5 text-[10.5px] font-medium text-ink-ghost">
+                                {isOutlook ? "Outlook" : "Gmail"}
+                              </span>
+                            )}
                             <span className="shrink-0 font-mono text-[11px] text-ink-wisp">
                               {formatDate(msg.date)}
                             </span>

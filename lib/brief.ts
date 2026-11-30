@@ -1,8 +1,9 @@
 import {
-  getAuthorizedClientForUser,
   isGoogleAuthFailure,
 } from "@/lib/google";
-import { fetchRecentMessages } from "@/lib/gmail";
+import { isMicrosoftAuthFailure } from "@/lib/microsoft";
+import { gatherMail, unavailableMailboxes } from "@/lib/mail/sources";
+import { MAILBOX_LABEL } from "@/lib/mail/types";
 import { gatherEvents } from "@/lib/calendar-sources";
 import { buildSourceIndex, linkPriorities, type SourceKind } from "./brief-links";
 import { listPrepItems } from "@/lib/prep";
@@ -99,6 +100,9 @@ export type Brief = {
   // (typically an expired/revoked Google token), so the brief was built
   // from calendar alone rather than failing outright.
   mailUnavailable?: boolean;
+  // With two mailboxes connected, the one(s) that couldn't be read this
+  // morning ("Outlook"), while the other still made it into the brief.
+  mailboxesUnavailable?: string[];
   newsHighlights?: NewsHighlight[];
   // A written read on markets and world events. Unlike the headlines and
   // the quote tiles — which are passed through verbatim precisely so
@@ -470,6 +474,7 @@ function isDegraded(brief: Brief): boolean {
   return Boolean(
     brief.calendarUnavailable ||
       brief.mailUnavailable ||
+      brief.mailboxesUnavailable?.length ||
       brief.newsUnavailable ||
       brief.marketsUnavailable
   );
@@ -532,8 +537,13 @@ export async function generateBrief(
     subject: string;
     snippet: string;
     date: string;
+    // Only when two mailboxes are connected: "Gmail" / "Outlook", so the
+    // brief can say which inbox something is in.
+    mailbox?: string;
   }[] = [];
   let narrowedEvents: EventSummary[] = [];
+  let mailboxesUnavailable: string[] = [];
+  let twoMailboxes = false;
   let calendarUnavailable = false;
   // Mirrors calendarUnavailable: a dead Gmail token shouldn't take the
   // whole brief down when calendar alone is still enough to be useful.
@@ -610,28 +620,51 @@ export async function generateBrief(
   );
 
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
-      return {
-        ok: false,
-        error: "Google not connected",
-        code: "not_connected",
-        status: 400,
-      };
-    }
-
-    // Calendar is optional here in a way it isn't on its own route: a
-    // brief built from email alone is still worth reading, so a calendar
-    // that can't be reached gets flagged rather than failing the request.
-    // gatherEvents pulls Google and Apple together — the brief sees one
-    // list and never learns there are two services behind it.
-    const [messagesResult, eventsResult] = await Promise.allSettled([
-      fetchRecentMessages(client, MESSAGE_FETCH_LIMIT, userId),
+    // Every connected mailbox, read together with the calendars. Mail is
+    // needed for a brief at all — a user with no mailbox connected gets
+    // "not connected", exactly as a Google-less user always did.
+    const [mailResult, eventsResult] = await Promise.allSettled([
+      gatherMail(userId, MESSAGE_FETCH_LIMIT),
       // The zone is already resolved above; passing it saves
       // gatherEvents a second profile read and keeps the window's
       // midnight and this brief's "today" in agreement.
       gatherEvents(userId, CALENDAR_DAYS, undefined, { timeZone }),
     ]);
+    if (mailResult.status === "rejected") throw mailResult.reason;
+    const mail = mailResult.value;
+
+    if (!mail.mailboxes.length) {
+      // A dead grant is a reconnect, not a degraded brief — the same
+      // answer Gmail always gave, now in whichever mailbox's words.
+      for (const [provider, error] of Object.entries(mail.errors)) {
+        if (isGoogleAuthFailure(error) || isMicrosoftAuthFailure(error)) {
+          return {
+            ok: false,
+            error:
+              provider === "microsoft"
+                ? "Your Microsoft connection has expired — reconnect to restore access."
+                : "Your Google connection has expired — reconnect to restore access.",
+            code: "reauth_required",
+            status: 401,
+          };
+        }
+      }
+      if (!Object.keys(mail.errors).length) {
+        return {
+          ok: false,
+          error: "Google not connected",
+          code: "not_connected",
+          status: 400,
+        };
+      }
+    }
+    twoMailboxes = mail.mailboxes.length > 1;
+    if (mail.mailboxes.length) {
+      mailboxesUnavailable = unavailableMailboxes(mail.status).map((p) => MAILBOX_LABEL[p]);
+    }
+    const messagesResult: PromiseSettledResult<typeof mail.messages> = mail.mailboxes.length
+      ? { status: "fulfilled", value: mail.messages }
+      : { status: "rejected", reason: Object.values(mail.errors)[0] };
 
     // Mail is optional here the same way calendar is: a brief built
     // from calendar alone (or neither) is still worth showing, so a
@@ -642,7 +675,7 @@ export async function generateBrief(
     }
 
     if (eventsResult.status === "fulfilled") {
-      const { events, google, apple } = eventsResult.value;
+      const { events, google, apple, microsoft } = eventsResult.value;
       narrowedEvents = events.filter((event) =>
         isTodayOrTomorrow(event, timeZone)
       );
@@ -670,10 +703,10 @@ export async function generateBrief(
       // Only claim the calendar is unavailable when no service came
       // through. One source failing while the other works means the
       // brief is thinner than it should be, not blind.
-      calendarUnavailable = google !== "ok" && apple !== "ok";
+      calendarUnavailable = google !== "ok" && apple !== "ok" && microsoft !== "ok";
       if (calendarUnavailable) {
         console.error(
-          `Brief: calendar unavailable (google: ${google}, apple: ${apple})`
+          `Brief: calendar unavailable (google: ${google}, apple: ${apple}, microsoft: ${microsoft})`
         );
       }
     } else {
@@ -695,6 +728,7 @@ export async function generateBrief(
           subject: m.subject,
           snippet: m.snippet.slice(0, SNIPPET_CHARS),
           date: m.date,
+          ...(twoMailboxes ? { mailbox: MAILBOX_LABEL[m.provider ?? "google"] } : {}),
         }));
     }
   } catch (err: unknown) {
@@ -829,7 +863,15 @@ export async function generateBrief(
                 "",
                 mailUnavailable
                   ? "Email data is unavailable — write the brief from calendar alone and do not refer to unread mail."
-                  : `Unread email:\n${JSON.stringify(narrowedEmails, null, 2)}`,
+                  : (twoMailboxes
+                      ? "The user has two inboxes; each email says which (`mailbox`). " +
+                        "Mention it only where it helps them find the message.\n"
+                      : "") +
+                    (mailboxesUnavailable.length
+                      ? `${mailboxesUnavailable.join(" and ")} mail couldn't be read this morning — ` +
+                        "write from the mail below and don't imply that inbox is empty.\n"
+                      : "") +
+                    `Unread email:\n${JSON.stringify(narrowedEmails, null, 2)}`,
                 "",
                 narrowedArticles.length
                   ? `News articles. Pick newsHighlights titles from this ` +
@@ -954,6 +996,7 @@ export async function generateBrief(
       scheduleNote: output.scheduleNote,
       ...(calendarUnavailable ? { calendarUnavailable: true } : {}),
       ...(mailUnavailable ? { mailUnavailable: true } : {}),
+      ...(mailboxesUnavailable.length ? { mailboxesUnavailable } : {}),
       ...(newsHighlights.length ? { newsHighlights } : {}),
       ...(situation ? { situation } : {}),
       ...(newsUnavailable ? { newsUnavailable } : {}),

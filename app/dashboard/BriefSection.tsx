@@ -51,6 +51,7 @@ type Brief = {
   scheduleNote: string;
   calendarUnavailable?: boolean;
   mailUnavailable?: boolean;
+  mailboxesUnavailable?: string[];
   newsHighlights?: NewsHighlight[];
   situation?: string;
   newsUnavailable?: "fetch_failed";
@@ -451,6 +452,12 @@ export default function BriefSection({
               </p>
             )}
 
+            {!status.brief.mailUnavailable && status.brief.mailboxesUnavailable?.length ? (
+              <p className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                {status.brief.mailboxesUnavailable.join(" and ")} mail wasn&apos;t available
+                this morning, so this brief covers your other inbox only.
+              </p>
+            ) : null}
             {status.brief.mailUnavailable && (
               <p className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
                 Based on your calendar only — your mail wasn&apos;t available

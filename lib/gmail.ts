@@ -26,6 +26,9 @@ export type EmailSummary = {
   // Whether the message carries List-Unsubscribe. Only populated by the
   // inbox fetch that triage uses; the plain inbox list doesn't need it.
   bulk?: boolean;
+  // Which mailbox this came from. Absent on Gmail messages (they predate
+  // Outlook, and absent means Gmail everywhere); "microsoft" on Outlook's.
+  provider?: "google" | "microsoft";
 };
 
 function parseFromHeader(raw: string): { name: string; email: string } {
@@ -209,6 +212,9 @@ export type EmailThread = {
   lastMessageId: string;
   lastRfcMessageId: string;
   lastReferences: string;
+  // Where to open the conversation in its own mail app, when the mailbox
+  // provides a link (Outlook does; the Gmail link is built from threadId).
+  webUrl?: string;
 };
 
 // How much of any single message body Claude is shown. Long quoted reply
@@ -223,7 +229,7 @@ const MAX_FULL_BODY_CHARS = 200_000;
 // Strip the quoted copy of the previous message that clients append below
 // a reply. Without this, a five-message thread hands the model the first
 // message five times over.
-function stripQuotedReply(body: string): string {
+export function stripQuotedReply(body: string): string {
   const lines = body.split("\n");
   const cutoff = lines.findIndex((line) =>
     /^\s*(>|On .+ wrote:|-{2,}\s*Original Message|_{5,})/.test(line)
@@ -341,7 +347,7 @@ function encodeHeaderValue(value: string): string {
   return `=?UTF-8?B?${Buffer.from(value, "utf-8").toString("base64")}?=`;
 }
 
-function replySubject(subject: string): string {
+export function replySubject(subject: string): string {
   return /^\s*re:/i.test(subject) ? subject : `Re: ${subject}`;
 }
 

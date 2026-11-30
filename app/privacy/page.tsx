@@ -37,6 +37,18 @@ export default function PrivacyPage() {
           iCloud you provide an app-specific password, which we encrypt.
         </li>
         <li>
+          <strong>Microsoft Outlook</strong> (Outlook.com, Hotmail, Live and
+          Microsoft 365), if you connect it — your Outlook calendar events, for
+          the same purposes as Google Calendar; and, only if you turn on
+          Outlook mail, your inbox&apos;s message details (sender, subject, a
+          short preview, date, read status) and the full text of conversations
+          you open or ask about, so we can summarize mail, save reply drafts in
+          your Outlook Drafts folder, move messages to Archive or Deleted Items,
+          add categories, and create inbox rules, when you ask. Nexus cannot
+          send mail from your Outlook account: it never asks Microsoft for that
+          permission.
+        </li>
+        <li>
           <strong>Google Contacts</strong> — names and email addresses, read-only, to
           suggest guests and recognize people who matter to you.
         </li>
@@ -79,6 +91,17 @@ export default function PrivacyPage() {
         permission, where necessary for security, or to comply with law.
       </p>
 
+      <h2>Microsoft data</h2>
+      <p>
+        Data from Microsoft Graph is used only to provide the features above,
+        under the same rules as Google data: never sold, never used for
+        advertising, never used to train AI models, and not read by people
+        except with your permission, for security, or to comply with law.
+        Nexus never permanently deletes Outlook mail — anything it removes goes
+        to Deleted Items, and every change can be undone from your Activity
+        page.
+      </p>
+
       <h2>Service providers</h2>
       <p>We share data only with providers that run parts of the service for us:</p>
       <ul>
@@ -92,19 +115,33 @@ export default function PrivacyPage() {
 
       <h2>Storage and security</h2>
       <p>
-        Data is encrypted in transit. Google tokens and your iCloud password
-        are additionally encrypted at rest with AES-256-GCM. Database access is
-        restricted to our servers. We keep a cached copy of each day&apos;s brief
-        for that day only, and we do not store copies of your mailbox.
+        Data is encrypted in transit. Google and Microsoft tokens and your
+        iCloud password are additionally encrypted at rest with AES-256-GCM.
+        Database access is restricted to our servers. We keep a cached copy of
+        each day&apos;s brief for that day only, and we do not store copies of
+        your mailbox — Gmail or Outlook. What we do keep from your mail: the
+        day&apos;s brief, your Activity log (which lists the messages and folders
+        each action touched, so it can be undone), and any notes Nexus
+        remembers that cite a message.
       </p>
 
       <h2>Your choices</h2>
       <ul>
         <li>Disconnect Google or iCloud at any time from the dashboard; this revokes our access.</li>
+        <li>
+          Turn Outlook mail off, or disconnect Microsoft, from the dashboard.
+          Nexus stops using it immediately and deletes its Microsoft tokens on
+          disconnect. Microsoft has no way for an app to revoke its own access,
+          so to remove Nexus at Microsoft too, use{" "}
+          <a href="https://account.live.com/consent/Manage">account.live.com/consent/Manage</a>{" "}
+          (personal accounts) or{" "}
+          <a href="https://myapps.microsoft.com">myapps.microsoft.com</a> (work or school).
+        </li>
         <li>View and delete what Nexus remembers on the Memory page.</li>
         <li>
           Delete your account from Settings. This revokes access and permanently
-          deletes everything we hold about you.
+          deletes everything we hold about you, including everything from
+          Outlook: tokens, cached briefs, Activity entries and remembered notes.
         </li>
         <li>
           You can also revoke access from your{" "}

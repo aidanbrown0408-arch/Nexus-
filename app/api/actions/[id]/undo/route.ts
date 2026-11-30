@@ -11,8 +11,8 @@ import {
 } from "@/lib/actions";
 import { invalidateUserData } from "@/lib/ttl-cache";
 import { getAuthorizedClientForUser } from "@/lib/google";
-import { deleteDraft, removeLabel, unarchiveMessages } from "@/lib/gmail";
-import { deleteFilter, untrashMessages } from "@/lib/filters";
+import { getMailboxForTarget } from "@/lib/mail/registry";
+import { MAILBOX_LABEL, providerOfTarget } from "@/lib/mail/types";
 import {
   deleteEvent,
   restoreEvent,
@@ -138,25 +138,11 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        try {
-          await deleteDraft(client, draftId);
-        } catch (err) {
-          // A draft the user already deleted by hand is the outcome we
-          // wanted anyway, so 404 counts as success rather than an error
-          // they can't do anything about.
-          const code =
-            typeof err === "object" && err && "code" in err
-              ? (err as { code: number }).code
-              : null;
-          if (code !== 404) throw err;
-        }
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        // A draft the user already deleted by hand is the outcome we
+        // wanted anyway, so "not found" counts as success.
+        await mailbox.deleteDraft(action.target);
         break;
       }
       case "unarchive": {
@@ -167,14 +153,9 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        await unarchiveMessages(client, ids);
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        await mailbox.unarchive(action.target);
         break;
       }
       case "remove_label": {
@@ -186,17 +167,12 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
         // Strips the label from the messages. The label itself stays —
         // deleting it would take it off anything else that carries it,
         // which is well beyond undoing this one action.
-        await removeLabel(client, ids, labelId);
+        await mailbox.untag(action.target);
         break;
       }
       case "delete_task": {
@@ -221,23 +197,10 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        try {
-          await deleteFilter(client, filterId);
-        } catch (err) {
-          // Already gone is the state we were after.
-          const code =
-            typeof err === "object" && err && "code" in err
-              ? (err as { code: number }).code
-              : null;
-          if (code !== 404) throw err;
-        }
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        // Already gone is the state we were after.
+        await mailbox.deleteFilter(filterId, { ignoreMissing: true });
         break;
       }
       case "untrash": {
@@ -250,14 +213,9 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Gmail not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        await untrashMessages(client, ids);
+        const mailbox = await getMailboxForTarget(userId, action.target);
+        if (!mailbox) return mailboxGone(action.target);
+        await mailbox.untrash(action.target);
         break;
       }
       case "delete_event": {
@@ -493,4 +451,14 @@ async function reverse(
   }
 
   return NextResponse.json({ ok: true });
+}
+
+// The mailbox an action was taken in is no longer connected (or, for
+// Outlook, mail has been turned off). Never retried against the other
+// mailbox: the ids in the row only mean anything in the one they came from.
+function mailboxGone(target: Record<string, string>) {
+  return NextResponse.json(
+    { error: `${MAILBOX_LABEL[providerOfTarget(target)]} not connected`, code: "not_connected" },
+    { status: 400 }
+  );
 }

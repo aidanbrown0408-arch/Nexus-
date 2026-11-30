@@ -140,6 +140,10 @@ export default function CalendarSection({
   // look identical otherwise. Read from the status route once connected.
   const [microsoftEmail, setMicrosoftEmail] = useState<string | null>(null);
   const [microsoftNote, setMicrosoftNote] = useState<string | null>(null);
+  // Outlook mail on/off for the connected Microsoft account. Null until
+  // the status call answers.
+  const [outlookMail, setOutlookMail] = useState<{ enabled: boolean } | null>(null);
+  const [outlookMailBusy, setOutlookMailBusy] = useState(false);
   // Prep lives here rather than inside each row so it survives a refresh
   // and so the header can count what's outstanding across the week.
   const [prep, setPrep] = useState<Record<string, PrepItem[]>>(() => snapshot?.prep ?? {});
@@ -424,8 +428,10 @@ export default function CalendarSection({
     let cancelled = false;
     fetch("/api/microsoft/status", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
-      .then((body: { email?: string | null } | null) => {
-        if (!cancelled) setMicrosoftEmail(body?.email ?? null);
+      .then((body: { email?: string | null; mail?: { enabled?: boolean } } | null) => {
+        if (cancelled) return;
+        setMicrosoftEmail(body?.email ?? null);
+        setOutlookMail(body?.mail ? { enabled: body.mail.enabled === true } : null);
       })
       .catch(() => {});
     return () => {
@@ -445,6 +451,28 @@ export default function CalendarSection({
     }
     fetchEvents();
   }, [fetchEvents]);
+
+  // Turning Outlook mail on goes through Microsoft's consent screen the
+  // first time (the route answers with where to send the browser);
+  // turning it off is immediate.
+  const toggleOutlookMail = useCallback(async (enabled: boolean) => {
+    setOutlookMailBusy(true);
+    try {
+      const res = await fetch("/api/microsoft/mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { connect?: string; enabled?: boolean };
+      if (body.connect) {
+        window.location.href = body.connect;
+        return;
+      }
+      if (res.ok) setOutlookMail({ enabled: body.enabled === true });
+    } finally {
+      setOutlookMailBusy(false);
+    }
+  }, []);
 
   // Only counts prep for events still on screen — an item attached to an
   // event that has since passed shouldn't keep nagging from the header.
@@ -913,7 +941,28 @@ export default function CalendarSection({
                   Disconnect
                 </button>
               </span>
-            ) : (
+            ) : null}
+            {microsoftConnected && outlookMail ? (
+              <span className="flex items-center gap-2 rounded-full bg-surface-sunken px-3 py-1 text-xs font-medium text-neutral-600">
+                <span className="whitespace-nowrap">
+                  Outlook mail: {outlookMail.enabled ? "on" : "off"}
+                </span>
+                <button
+                  type="button"
+                  disabled={outlookMailBusy}
+                  onClick={() => toggleOutlookMail(!outlookMail.enabled)}
+                  className="text-neutral-400 transition-colors hover:text-neutral-700 disabled:opacity-60"
+                  title={
+                    outlookMail.enabled
+                      ? "Stop Nexus reading and tidying your Outlook mail. Calendar stays connected."
+                      : "Let Nexus read your Outlook inbox, draft replies (never send), tidy and filter it."
+                  }
+                >
+                  {outlookMail.enabled ? "Turn off" : "Turn on"}
+                </button>
+              </span>
+            ) : null}
+            {microsoftConnected ? null : (
               <a
                 href="/api/microsoft/connect"
                 className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-700"

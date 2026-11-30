@@ -92,6 +92,7 @@ export const cacheKeys = {
   googleClient: (userId: string) => `google-client:${userId}`,
   microsoftClient: (userId: string) => `microsoft-client:${userId}`,
   gmail: (userId: string) => `gmail:${userId}:`,
+  outlookMail: (userId: string) => `outlook-mail:${userId}:`,
   calendar: (userId: string) => `calendar:${userId}:`,
   apple: (userId: string) => `apple:${userId}:`,
 };
@@ -102,6 +103,7 @@ export const cacheKeys = {
  */
 export function invalidateUserData(userId: string): void {
   invalidate(cacheKeys.gmail(userId));
+  invalidate(cacheKeys.outlookMail(userId));
   invalidate(cacheKeys.calendar(userId));
 }
 

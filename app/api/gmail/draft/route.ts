@@ -1,12 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { getAuthorizedClientForUser, canDraft } from "@/lib/google";
-import {
-  createReplyDraft,
-  fetchOwnEmail,
-  fetchThread,
-  replyRecipient,
-} from "@/lib/gmail";
+import { replyRecipient } from "@/lib/gmail";
+import { getMailboxForId } from "@/lib/mail/registry";
+import { MAILBOX_LABEL, providerOfId } from "@/lib/mail/types";
 import { draftReply, MAX_INSTRUCTION_LENGTH } from "@/lib/drafts";
 import { getProfile, type UserProfileRow } from "@/lib/profile";
 import { actionTarget, logAction } from "@/lib/actions";
@@ -16,7 +12,8 @@ import { allowRequest, rateLimitedResponse } from "@/lib/rate-limit";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Draft a reply to one thread and save it to the user's Gmail drafts.
+// Draft a reply to one thread and save it to the user's drafts, in
+// whichever mailbox (Gmail or Outlook) the message lives in.
 //
 // The first action Nexus takes on an account, and the safest one it
 // could: nothing is sent, and the worst outcome is a draft the user
@@ -55,30 +52,32 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Expected JSON" }, { status: 400 });
   }
 
+  // The message id says which mailbox to draft in; it is never guessed.
+  const name = MAILBOX_LABEL[providerOfId(messageId)];
+  let mailbox: Awaited<ReturnType<typeof getMailboxForId>> = null;
   try {
-    const client = await getAuthorizedClientForUser(userId);
-    if (!client) {
+    mailbox = await getMailboxForId(userId, messageId);
+    if (!mailbox) {
       return NextResponse.json(
-        { error: "Gmail not connected", code: "not_connected" },
+        { error: `${name} not connected`, code: "not_connected" },
         { status: 400 }
       );
     }
 
     // A grant from before drafts existed can read mail but not write a
-    // draft. Checking up front turns a 403 from Google into a prompt the
-    // UI can act on. (canDraft accepts gmail.modify or the older
-    // gmail.compose.)
-    if (!canDraft(client.credentials.scope)) {
+    // draft. Checking up front turns a 403 into a prompt the UI can act
+    // on. (On Gmail this accepts gmail.modify or the older gmail.compose.)
+    if (!mailbox.capabilities().draft) {
       return NextResponse.json(
         {
-          error: "Nexus needs permission to create drafts in your Gmail.",
+          error: `Nexus needs permission to create drafts in your ${name}.`,
           code: "scope_missing",
         },
         { status: 403 }
       );
     }
 
-    const thread = await fetchThread(client, messageId);
+    const thread = await mailbox.fetchThread(messageId);
 
     // Knowing which messages are the user's own changes both who the
     // reply is addressed to and how the model reads the thread. Not fatal
@@ -86,7 +85,7 @@ export async function POST(request: NextRequest) {
     // most of the time.
     let selfEmail: string | null = null;
     try {
-      selfEmail = await fetchOwnEmail(client);
+      selfEmail = await mailbox.ownAddress();
     } catch (err) {
       console.error("Draft: own address unavailable", errorMessage(err));
     }
@@ -110,14 +109,14 @@ export async function POST(request: NextRequest) {
     );
     const to = replyRecipient(thread, selfEmail);
 
-    const draft = await createReplyDraft(client, thread, to, body);
+    const draft = await mailbox.createReplyDraft(thread, to, body);
 
     // Logged after the write, with what it takes to undo it. An action
     // the user can't see in the log is an action they can't trust.
     const action = await logAction(userId, {
       kind: "draft_reply",
       summary: `Drafted a reply to ${to} about "${thread.subject}"`,
-      target: actionTarget.draft(draft.draftId, draft.threadId),
+      target: { ...actionTarget.draft(draft.draftId, draft.threadId), ...draft.undo },
       undo: "delete_draft",
     });
 
@@ -128,9 +127,9 @@ export async function POST(request: NextRequest) {
         to: draft.to,
         subject: draft.subject,
         body: draft.body,
-        // Opens the draft itself in Gmail rather than the inbox, so
-        // "review it" is one click and not a search.
-        url: `https://mail.google.com/mail/u/0/#drafts?compose=${draft.draftId}`,
+        // Opens the draft itself rather than the inbox, so "review it"
+        // is one click and not a search.
+        url: draft.url,
       },
       note,
       actionId: action?.id ?? null,
@@ -139,19 +138,20 @@ export async function POST(request: NextRequest) {
     console.error("Draft reply failed", errorMessage(err));
 
     const code =
-      typeof err === "object" && err && "code" in err
+      mailbox?.errorStatus(err) ??
+      (typeof err === "object" && err && "code" in err
         ? (err as { code: number }).code
-        : null;
+        : null);
     if (code === 401) {
       return NextResponse.json(
-        { error: "Gmail needs reconnecting.", code: "not_connected" },
+        { error: `${name} needs reconnecting.`, code: "not_connected" },
         { status: 401 }
       );
     }
     if (code === 403) {
       return NextResponse.json(
         {
-          error: "Nexus needs permission to create drafts in your Gmail.",
+          error: `Nexus needs permission to create drafts in your ${name}.`,
           code: "scope_missing",
         },
         { status: 403 }

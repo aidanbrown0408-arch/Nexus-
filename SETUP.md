@@ -311,6 +311,13 @@ nothing about an existing Google connection changes. Until it's applied,
 "Connect Microsoft" fails at the callback and every other calendar keeps
 working.
 
+### 1a-duodecies. Outlook mail switch (migration 006)
+
+Run `migrations/006-microsoft-mail.sql`. It adds one column,
+`microsoft_tokens.mail_enabled` (default off). Until it's applied,
+Outlook mail reads as off and **Turn on** reports that setup is needed;
+Gmail, Outlook Calendar and iCloud are unaffected.
+
 ### 1b. Grab the environment variables
 
 In Supabase → **Project Settings** → **API**, copy:
@@ -428,10 +435,16 @@ center; a free personal one works for registering the app.
    - `User.Read`
    - `Calendars.ReadWrite`
 
-   Nothing else — in particular no `Mail.*` scope yet; Outlook mail asks
-   for its own scopes later, incrementally. Don't click **Grant admin
-   consent** for your own tenant unless you want it; each user consents
-   for themselves.
+   - For **Outlook mail**: `Mail.ReadWrite` and
+     `MailboxSettings.ReadWrite` (both **Delegated**).
+
+   Nothing else — never `Mail.Send` (Nexus doesn't send), never
+   `Mail.ReadWrite.Shared`, and no **Application** permissions. Listing
+   the mail permissions here doesn't ask anyone for them: Nexus requests
+   them only when a user turns on Outlook mail, so someone who connects
+   for the calendar never sees a mail consent screen. Don't click **Grant
+   admin consent** for your own tenant unless you want it; each user
+   consents for themselves.
 5. **Branding** (recommended before real users). **Branding &
    properties**: name, logo, home page, terms and privacy URLs, and a
    **Publisher domain** you've verified.
@@ -444,8 +457,16 @@ center; a free personal one works for registering the app.
    Personal accounts aren't affected. Until it's done, a work user's
    admin can approve Nexus for their tenant instead.
 
-Then add the three variables in step 3, and run migration 005 (step
-1a-undecies).
+Then add the three variables in step 3, and run migrations 005 and 006
+(steps 1a-undecies and 1a-duodecies).
+
+**Outlook mail.** Once Microsoft is connected, the calendar card's
+footer shows **Outlook mail: off · Turn on**. Turning it on sends the
+user through Microsoft's consent screen for the two mail permissions;
+turning it off stops Nexus using Outlook mail immediately, without
+disconnecting the calendar. With Gmail and Outlook both on, the inbox,
+brief, triage and chat cover both, and filters ask which mailbox. See
+`MICROSOFT_VERIFICATION.md` before inviting work or school users.
 
 **Disconnecting.** Microsoft has no per-app token revocation endpoint,
 so "Disconnect Microsoft" deletes Nexus's stored tokens (after which

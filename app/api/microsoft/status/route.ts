@@ -5,6 +5,7 @@ import {
   PERSONAL_ACCOUNT_TENANT,
   getMicrosoftClientForUser,
   getMicrosoftConnection,
+  getMicrosoftMailState,
   isMicrosoftAuthFailure,
   missingScopes,
 } from "@/lib/microsoft";
@@ -23,6 +24,9 @@ export async function GET(request: Request) {
 
   try {
     const connection = await getMicrosoftConnection(userId);
+    const mail = connection
+      ? await getMicrosoftMailState(userId).catch(() => null)
+      : null;
 
     let healthy: boolean | null = null;
     if (connection && new URL(request.url).searchParams.get("check") === "1") {
@@ -46,6 +50,13 @@ export async function GET(request: Request) {
         : null,
       granted: connection?.scope ? connection.scope.split(/\s+/).filter(Boolean) : [],
       missing: connection ? missingScopes(connection.scope) : MICROSOFT_REQUIRED_SCOPES,
+      // Outlook mail: on in Nexus, and permitted by Microsoft. Both are
+      // needed; `granted` without `enabled` means it was turned off here.
+      mail: {
+        enabled: Boolean(mail?.enabled && mail.granted),
+        granted: Boolean(mail?.granted),
+        rules: Boolean(mail?.rulesGranted),
+      },
     });
   } catch (err) {
     console.error("Microsoft status check failed", errorMessage(err));

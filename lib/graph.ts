@@ -22,8 +22,30 @@ export const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 // silently shift every event.
 export const PREFER_UTC = 'outlook.timezone="UTC"';
 
+// Mail ids that survive a folder move. By default Graph gives a message a
+// new id when it changes folder — and archiving, moving to Deleted Items
+// and restoring are all folder moves, so an undo holding the old id would
+// find nothing. Every mail call sends this.
+export const PREFER_IMMUTABLE_IDS = 'IdType="ImmutableId"';
+// Message bodies as plain text, converted by Outlook, so the same
+// quoted-reply handling that works on Gmail's text/plain works here.
+export const PREFER_TEXT_BODY = 'outlook.body-content-type="text"';
+
+/** One Prefer header carrying several preferences, as Graph expects. */
+export function prefer(...values: string[]): Record<string, string> {
+  return { Prefer: values.join(", ") };
+}
+
 const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_RETRY_AFTER_MS = 5_000;
+// Throttling. Graph answers 429 (and sometimes 503/504) with a
+// Retry-After. Up to three attempts, honouring Retry-After when it's
+// short; without one, exponential backoff with jitter. A longer wait than
+// this is reported as `throttled` rather than slept through — a request
+// held for a minute is worse than "Outlook unavailable" for now, and the
+// rest of the page (Gmail, the calendar) isn't held up by it.
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_AFTER_MS = 10_000;
+const BACKOFF_BASE_MS = 500;
 
 export class GraphError extends Error {
   readonly status: number;
@@ -74,8 +96,29 @@ async function readError(response: Response): Promise<GraphError> {
 }
 
 /**
+ * How long to wait before attempt `attempt + 1`, or null to give up.
+ * Exported for tests.
+ */
+export function retryDelayMs(
+  attempt: number,
+  retryAfterHeader: string | null,
+  random: () => number = Math.random
+): number | null {
+  if (attempt + 1 >= MAX_ATTEMPTS) return null;
+  if (retryAfterHeader !== null && retryAfterHeader.trim() !== "") {
+    const seconds = Number(retryAfterHeader);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    const ms = seconds * 1000;
+    return ms <= MAX_RETRY_AFTER_MS ? Math.max(ms, 250) : null;
+  }
+  const base = BACKOFF_BASE_MS * 2 ** attempt;
+  return Math.round(base + random() * base);
+}
+
+/**
  * One Graph call. Returns parsed JSON, or null for a 202/204. Retries
- * once on 429/503/504 when Graph says how long to wait and it's short.
+ * 429/503/504 with backoff (see retryDelayMs); gives up with a
+ * `throttled` GraphError rather than waiting a long time.
  */
 export async function graphRequest<T>(
   auth: GraphAuth,
@@ -105,15 +148,15 @@ export async function graphRequest<T>(
     }
 
     const retryable = [429, 503, 504].includes(response.status);
-    const retryAfter = Number(response.headers.get("retry-after")) * 1000;
-    if (
-      retryable &&
-      attempt === 0 &&
-      Number.isFinite(retryAfter) &&
-      retryAfter <= MAX_RETRY_AFTER_MS
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, Math.max(retryAfter, 250)));
-      continue;
+    if (retryable) {
+      const delay = retryDelayMs(attempt, response.headers.get("retry-after"));
+      if (delay !== null) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+      if (response.status === 429) {
+        throw new GraphError(429, "throttled", "Microsoft is rate-limiting requests right now");
+      }
     }
     throw await readError(response);
   }
@@ -148,4 +191,50 @@ export async function graphPaged<T>(
 /** Graph's status code from any thrown value, when there is one. */
 export function graphStatus(err: unknown): number | null {
   return err instanceof GraphError ? err.status : null;
+}
+
+// --- $batch ---------------------------------------------------------------
+
+export type BatchRequest = {
+  id: string;
+  method: "GET" | "POST" | "PATCH" | "DELETE";
+  // Relative to /v1.0, e.g. "/me/messages/{id}/move".
+  url: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+};
+
+export type BatchResponse = { id: string; status: number; body: unknown };
+
+// Graph accepts at most 20 requests per $batch.
+const BATCH_SIZE = 20;
+
+/**
+ * Run many small requests as $batch calls of 20, one batch at a time
+ * (never in parallel, which is what trips throttling). Each result is
+ * reported on its own: one message that couldn't move doesn't hide that
+ * nineteen did.
+ */
+export async function graphBatch(
+  auth: GraphAuth,
+  requests: BatchRequest[]
+): Promise<BatchResponse[]> {
+  const results: BatchResponse[] = [];
+  for (let i = 0; i < requests.length; i += BATCH_SIZE) {
+    const chunk = requests.slice(i, i + BATCH_SIZE).map((r) => ({
+      id: r.id,
+      method: r.method,
+      url: r.url,
+      ...(r.body !== undefined
+        ? { body: r.body, headers: { "Content-Type": "application/json", ...(r.headers ?? {}) } }
+        : r.headers
+          ? { headers: r.headers }
+          : {}),
+    }));
+    const response = await graphRequest<{ responses?: BatchResponse[] }>(auth, "POST", "/$batch", {
+      body: { requests: chunk },
+    });
+    results.push(...(response?.responses ?? []));
+  }
+  return results;
 }
