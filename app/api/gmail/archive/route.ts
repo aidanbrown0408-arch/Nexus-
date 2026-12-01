@@ -1,10 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { getMailbox } from "@/lib/mail/registry";
+import { categoryNameFromTagId } from "@/lib/mail/outlook-map";
 import {
   groupByProvider,
   MAILBOX_LABEL,
   providerOfId,
+  type MailProvider,
+  type MailProviderId,
   type MailTag,
 } from "@/lib/mail/types";
 import { actionTarget, logAction } from "@/lib/actions";
@@ -75,16 +78,20 @@ export async function POST(request: NextRequest) {
     let appliedLabel: { id: string; name: string } | null = null;
     let lastAction: Awaited<ReturnType<typeof logAction>> = null;
 
-    // The label the user picked from the list belongs to one mailbox.
-    // The other mailbox gets a tag of the same name.
     let pickedLabelName: string | undefined;
 
-    for (const [provider, group] of groups) {
-      const name = MAILBOX_LABEL[provider];
-      const mailbox = await getMailbox(userId, provider);
+    // Every mailbox is opened and checked before anything is written, so
+    // a missing permission on the second one can't leave the first one's
+    // messages archived behind an error that says nothing happened.
+    const opened: { provider: MailProviderId; group: string[]; mailbox: MailProvider }[] = [];
+    const mailboxes = await Promise.all(
+      [...groups.keys()].map((provider) => getMailbox(userId, provider))
+    );
+    for (const [i, [provider, group]] of [...groups].entries()) {
+      const mailbox = mailboxes[i];
       if (!mailbox) {
         return NextResponse.json(
-          { error: `${name} not connected`, code: "not_connected" },
+          { error: `${MAILBOX_LABEL[provider]} not connected`, code: "not_connected" },
           { status: 400 }
         );
       }
@@ -97,6 +104,28 @@ export async function POST(request: NextRequest) {
           { status: 403 }
         );
       }
+      opened.push({ provider, group, mailbox });
+    }
+
+    // A label picked from the list belongs to one mailbox; messages in the
+    // other get a tag of the same name. That name is looked up now, before
+    // any write, for the same reason as above.
+    if (!labelName && labelId && opened.some((o) => o.provider !== providerOfId(labelId))) {
+      const owner =
+        opened.find((o) => o.provider === providerOfId(labelId))?.mailbox ??
+        (await getMailbox(userId, providerOfId(labelId)).catch(() => null));
+      const known = owner ? await owner.listTags().catch(() => []) : [];
+      pickedLabelName = known.find((t) => t.id === labelId)?.name;
+      if (!pickedLabelName) {
+        return NextResponse.json(
+          { error: "Couldn't find that label.", code: "archive_failed" },
+          { status: 400 }
+        );
+      }
+    }
+
+    for (const { provider, group, mailbox } of opened) {
+      const name = MAILBOX_LABEL[provider];
 
       // Label first, archive second. If the label fails the mail is still
       // in the inbox and the user can retry the whole thing; the other
@@ -107,24 +136,13 @@ export async function POST(request: NextRequest) {
         if (labelName) {
           label = await mailbox.ensureTag(labelName);
         } else if (labelId && providerOfId(labelId) === provider) {
-          label = { id: labelId, name: labelId };
-          if (!pickedLabelName && groups.size > 1) {
-            const known = await mailbox.listTags().catch(() => []);
-            pickedLabelName = known.find((t) => t.id === labelId)?.name;
-          }
+          // An Outlook category id carries its name; a Gmail label id doesn't.
+          label = {
+            id: labelId,
+            name: provider === "microsoft" ? categoryNameFromTagId(labelId) : labelId,
+          };
         } else {
-          if (!pickedLabelName && labelId) {
-            const owner = await getMailbox(userId, providerOfId(labelId)).catch(() => null);
-            const known = owner ? await owner.listTags().catch(() => []) : [];
-            pickedLabelName = known.find((t) => t.id === labelId)?.name;
-          }
-          if (!pickedLabelName) {
-            return NextResponse.json(
-              { error: "Couldn't find that label.", code: "archive_failed" },
-              { status: 400 }
-            );
-          }
-          label = await mailbox.ensureTag(pickedLabelName);
+          label = await mailbox.ensureTag(pickedLabelName as string);
         }
         const tagUndo = await mailbox.tag(group, label);
         appliedLabel = { id: label.id, name: label.name };

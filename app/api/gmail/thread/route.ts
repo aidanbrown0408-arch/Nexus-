@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { getMailboxForId, mailFailure } from "@/lib/mail/registry";
 import { MAILBOX_LABEL, providerOfId } from "@/lib/mail/types";
+import { errorMessage } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,7 +35,7 @@ export async function GET(request: NextRequest) {
     const thread = await mailbox.fetchThread(messageId, { full: true });
     return NextResponse.json({ thread });
   } catch (err: unknown) {
-    console.error(`${MAILBOX_LABEL[provider]} thread fetch failed`, err);
+    console.error(`${MAILBOX_LABEL[provider]} thread fetch failed`, errorMessage(err));
     const { body, status } = await mailFailure(provider, err, "Couldn't open that email.");
     return NextResponse.json(body, { status });
   }

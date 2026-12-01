@@ -10,7 +10,11 @@ import {
   readMessageIds,
 } from "@/lib/actions";
 import { invalidateUserData } from "@/lib/ttl-cache";
-import { getAuthorizedClientForUser } from "@/lib/google";
+import {
+  getAuthorizedClientForUser,
+  googleFailureResponse,
+  isGoogleAuthFailure,
+} from "@/lib/google";
 import { getMailboxForTarget } from "@/lib/mail/registry";
 import { MAILBOX_LABEL, providerOfTarget } from "@/lib/mail/types";
 import {
@@ -115,6 +119,17 @@ export async function POST(request: NextRequest, context: Context) {
   } catch (err) {
     console.error("Undo failed", errorMessage(err));
     if (claimed) await releaseUndo(userId, params.id).catch(() => {});
+    // An expired Google or Microsoft grant is something the user can fix,
+    // so it gets "reconnect" rather than a dead-end "try again". The claim
+    // was released above, so the undo still works once they have.
+    if (isGoogleAuthFailure(err)) {
+      const { body, status } = googleFailureResponse(err, "Couldn't undo that.");
+      return NextResponse.json(body, { status });
+    }
+    if (isMicrosoftAuthFailure(err)) {
+      const { body, status } = microsoftFailureResponse(err, "Couldn't undo that.");
+      return NextResponse.json(body, { status });
+    }
     return NextResponse.json(
       { error: "Couldn't undo that just now.", code: "undo_failed" },
       { status: 503 }
@@ -127,150 +142,101 @@ async function reverse(
   userId: string,
   options: { acknowledgeNotify: boolean }
 ): Promise<NextResponse> {
-  {
-
-    switch (action.undo) {
-      case "delete_draft": {
-        const draftId = readDraftId(action.target);
-        if (!draftId) {
-          return NextResponse.json(
-            { error: "That action didn't record a draft to remove." },
-            { status: 422 }
-          );
-        }
-        const mailbox = await getMailboxForTarget(userId, action.target);
-        if (!mailbox) return mailboxGone(action.target);
-        // A draft the user already deleted by hand is the outcome we
-        // wanted anyway, so "not found" counts as success.
-        await mailbox.deleteDraft(action.target);
-        break;
+  switch (action.undo) {
+    case "delete_draft": {
+      const draftId = readDraftId(action.target);
+      if (!draftId) {
+        return NextResponse.json(
+          { error: "That action didn't record a draft to remove." },
+          { status: 422 }
+        );
       }
-      case "unarchive": {
-        const ids = readMessageIds(action.target);
-        if (!ids.length) {
-          return NextResponse.json(
-            { error: "That action didn't record any messages to restore." },
-            { status: 422 }
-          );
-        }
-        const mailbox = await getMailboxForTarget(userId, action.target);
-        if (!mailbox) return mailboxGone(action.target);
-        await mailbox.unarchive(action.target);
-        break;
+      const mailbox = await getMailboxForTarget(userId, action.target);
+      if (!mailbox) return mailboxGone(action.target);
+      // A draft the user already deleted by hand is the outcome we
+      // wanted anyway, so "not found" counts as success.
+      await mailbox.deleteDraft(action.target);
+      break;
+    }
+    case "unarchive": {
+      const ids = readMessageIds(action.target);
+      if (!ids.length) {
+        return NextResponse.json(
+          { error: "That action didn't record any messages to restore." },
+          { status: 422 }
+        );
       }
-      case "remove_label": {
-        const ids = readMessageIds(action.target);
-        const labelId = readLabelId(action.target);
-        if (!ids.length || !labelId) {
-          return NextResponse.json(
-            { error: "That action didn't record a label to remove." },
-            { status: 422 }
-          );
-        }
-        const mailbox = await getMailboxForTarget(userId, action.target);
-        if (!mailbox) return mailboxGone(action.target);
-        // Strips the label from the messages. The label itself stays —
-        // deleting it would take it off anything else that carries it,
-        // which is well beyond undoing this one action.
-        await mailbox.untag(action.target);
-        break;
+      const mailbox = await getMailboxForTarget(userId, action.target);
+      if (!mailbox) return mailboxGone(action.target);
+      await mailbox.unarchive(action.target);
+      break;
+    }
+    case "remove_label": {
+      const ids = readMessageIds(action.target);
+      const labelId = readLabelId(action.target);
+      if (!ids.length || !labelId) {
+        return NextResponse.json(
+          { error: "That action didn't record a label to remove." },
+          { status: 422 }
+        );
       }
-      case "delete_task": {
-        const itemId = readItemId(action.target);
-        if (!itemId) {
-          return NextResponse.json(
-            { error: "That action didn't record a reminder to remove." },
-            { status: 422 }
-          );
-        }
-        // No 404 special-case needed: the delete filters on the user id
-        // and simply matches nothing if the user already removed the row
-        // by hand, which is the state we were after anyway.
-        await deletePrepItem(userId, itemId);
-        break;
+      const mailbox = await getMailboxForTarget(userId, action.target);
+      if (!mailbox) return mailboxGone(action.target);
+      // Strips the label from the messages. The label itself stays —
+      // deleting it would take it off anything else that carries it,
+      // which is well beyond undoing this one action.
+      await mailbox.untag(action.target);
+      break;
+    }
+    case "delete_task": {
+      const itemId = readItemId(action.target);
+      if (!itemId) {
+        return NextResponse.json(
+          { error: "That action didn't record a reminder to remove." },
+          { status: 422 }
+        );
       }
-      case "remove_filter": {
-        const filterId = action.target.filterId;
-        if (!filterId) {
-          return NextResponse.json(
-            { error: "That action didn't record a filter to remove." },
-            { status: 422 }
-          );
-        }
-        const mailbox = await getMailboxForTarget(userId, action.target);
-        if (!mailbox) return mailboxGone(action.target);
-        // Already gone is the state we were after.
-        await mailbox.deleteFilter(filterId, { ignoreMissing: true });
-        break;
+      // No 404 special-case needed: the delete filters on the user id
+      // and simply matches nothing if the user already removed the row
+      // by hand, which is the state we were after anyway.
+      await deletePrepItem(userId, itemId);
+      break;
+    }
+    case "remove_filter": {
+      const filterId = action.target.filterId;
+      if (!filterId) {
+        return NextResponse.json(
+          { error: "That action didn't record a filter to remove." },
+          { status: 422 }
+        );
       }
-      case "untrash": {
-        // Stored as a comma-joined string so `target` stays a flat
-        // string map and no action type needs its own column.
-        const ids = readMessageIds(action.target);
-        if (!ids.length) {
-          return NextResponse.json(
-            { error: "That action didn't record any messages to restore." },
-            { status: 422 }
-          );
-        }
-        const mailbox = await getMailboxForTarget(userId, action.target);
-        if (!mailbox) return mailboxGone(action.target);
-        await mailbox.untrash(action.target);
-        break;
+      const mailbox = await getMailboxForTarget(userId, action.target);
+      if (!mailbox) return mailboxGone(action.target);
+      // Already gone is the state we were after.
+      await mailbox.deleteFilter(filterId, { ignoreMissing: true });
+      break;
+    }
+    case "untrash": {
+      // Stored as a comma-joined string so `target` stays a flat
+      // string map and no action type needs its own column.
+      const ids = readMessageIds(action.target);
+      if (!ids.length) {
+        return NextResponse.json(
+          { error: "That action didn't record any messages to restore." },
+          { status: 422 }
+        );
       }
-      case "delete_event": {
-        // An Outlook event Nexus created: addressed by id + calendar, like
-        // Google. If it had guests, Outlook emails them the cancellation
-        // — they got the invitation, so that's the honest reversal, and
-        // the same thing the Google branch below does with notify=true.
-        if (action.target.source === "microsoft") {
-          const { eventId, calendarId } = action.target;
-          if (!eventId || !calendarId) {
-            return NextResponse.json(
-              { error: "That action didn't record an event to remove." },
-              { status: 422 }
-            );
-          }
-          try {
-            const client = await getMicrosoftClientForUser(userId);
-            if (!client) {
-              return NextResponse.json(
-                { error: "Microsoft not connected", code: "not_connected" },
-                { status: 400 }
-              );
-            }
-            await deleteOutlookEvent(client, calendarId, eventId);
-          } catch (err) {
-            if (isMicrosoftAuthFailure(err)) {
-              const { body, status } = microsoftFailureResponse(err, "Couldn't undo that.");
-              return NextResponse.json(body, { status });
-            }
-            throw err;
-          }
-          break;
-        }
-
-        // An Apple event Nexus created is addressed by the CalDAV object
-        // URL it got back at creation, not by an id and a calendar.
-        if (action.target.source === "apple") {
-          const objectUrl = action.target.objectUrl;
-          if (!objectUrl) {
-            return NextResponse.json(
-              { error: "That action didn't record an event to remove." },
-              { status: 422 }
-            );
-          }
-          const credentials = await getAppleCredentials(userId);
-          if (!credentials) {
-            return NextResponse.json(
-              { error: "Apple Calendar not connected", code: "not_connected" },
-              { status: 400 }
-            );
-          }
-          await deleteAppleEvent(credentials, objectUrl);
-          break;
-        }
-
+      const mailbox = await getMailboxForTarget(userId, action.target);
+      if (!mailbox) return mailboxGone(action.target);
+      await mailbox.untrash(action.target);
+      break;
+    }
+    case "delete_event": {
+      // An Outlook event Nexus created: addressed by id + calendar, like
+      // Google. If it had guests, Outlook emails them the cancellation
+      // — they got the invitation, so that's the honest reversal, and
+      // the same thing the Google branch below does with notify=true.
+      if (action.target.source === "microsoft") {
         const { eventId, calendarId } = action.target;
         if (!eventId || !calendarId) {
           return NextResponse.json(
@@ -278,176 +244,222 @@ async function reverse(
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
-          return NextResponse.json(
-            { error: "Calendar not connected", code: "not_connected" },
-            { status: 400 }
-          );
-        }
-        // Undoing an event Nexus created: nobody else has acted on it
-        // yet, so this is the one calendar operation that's a clean
-        // reversal. Guests do get the cancellation, since they got the
-        // invite.
-        await deleteEvent(client, calendarId, eventId, true);
-        break;
-      }
-      case "restore_event": {
-        const raw = action.target.snapshot;
-        if (!raw) {
-          return NextResponse.json(
-            { error: "That action didn't record enough to restore." },
-            { status: 422 }
-          );
-        }
-
-        // An Outlook deletion snapshots Graph's own fields (times in the
-        // event's zone, the recurrence pattern verbatim) and replays them.
-        if (action.target.source === "microsoft") {
-          let snapshot: OutlookEventSnapshot;
-          try {
-            snapshot = JSON.parse(raw) as OutlookEventSnapshot;
-          } catch {
+        try {
+          const client = await getMicrosoftClientForUser(userId);
+          if (!client) {
             return NextResponse.json(
-              { error: "That action's saved copy of the event is unreadable." },
-              { status: 422 }
-            );
-          }
-
-          // Graph sends invitations whenever an event with guests is
-          // created, with no way to stop it. So this asks first, the same
-          // way the delete did — the user sees "this will email your N
-          // guests" before it happens, not after.
-          const replay = restorableSnapshot(snapshot);
-          if (replay.attendees.length > 0 && !options.acknowledgeNotify) {
-            const n = replay.attendees.length;
-            return NextResponse.json(
-              {
-                error: `Putting this back will email ${n} guest${
-                  n === 1 ? "" : "s"
-                } a new invitation — Outlook always does when a meeting is created. Restore anyway?`,
-                code: "guests_will_be_notified",
-                guestCount: n,
-              },
-              { status: 409 }
-            );
-          }
-
-          try {
-            const client = await getMicrosoftClientForUser(userId);
-            if (!client) {
-              return NextResponse.json(
-                { error: "Microsoft not connected", code: "not_connected" },
-                { status: 400 }
-              );
-            }
-            const restored = await restoreOutlookEvent(client, snapshot);
-
-            // Say exactly what didn't come back, rather than a generic
-            // "restored".
-            const notes: string[] = ["It's a new event, so its link and id changed."];
-            if (snapshot.isOnlineMeeting && snapshot.isOrganizer) {
-              notes.push("It has a new Teams link.");
-            }
-            if (snapshot.bodyDropped) notes.push("The original notes weren't kept.");
-            if (snapshot.recurrence) {
-              notes.push("Single occurrences that had been moved are back at their usual time.");
-            }
-            if (!snapshot.isOrganizer && snapshot.attendees.length > 0) {
-              notes.push("You were a guest, so it's back as a private copy without the guest list.");
-            } else if (replay.attendees.length > 0) {
-              notes.push("Guests were sent a new invitation.");
-            }
-
-            return NextResponse.json({
-              ok: true,
-              recreated: true,
-              eventId: restored.id,
-              note: notes.join(" "),
-            });
-          } catch (err) {
-            if (isMicrosoftAuthFailure(err)) {
-              const { body, status } = microsoftFailureResponse(err, "Couldn't restore that.");
-              return NextResponse.json(body, { status });
-            }
-            throw err;
-          }
-        }
-
-        // An Apple deletion snapshots the .ics fields rather than a
-        // Google-shaped EventSnapshot (no attendees, no recurrence — see
-        // snapshotAppleEvent), so it gets its own restore path back
-        // through createAppleEvent rather than restoreEvent.
-        if (action.target.source === "apple") {
-          let snapshot: AppleEventSnapshot;
-          try {
-            snapshot = JSON.parse(raw) as AppleEventSnapshot;
-          } catch {
-            return NextResponse.json(
-              { error: "That action's saved copy of the event is unreadable." },
-              { status: 422 }
-            );
-          }
-          const credentials = await getAppleCredentials(userId);
-          if (!credentials) {
-            return NextResponse.json(
-              { error: "Apple Calendar not connected", code: "not_connected" },
+              { error: "Microsoft not connected", code: "not_connected" },
               { status: 400 }
             );
           }
-          const restored = await createAppleEvent(credentials, {
-            calendarUrl: snapshot.calendarUrl,
-            summary: snapshot.summary,
-            start: snapshot.start,
-            end: snapshot.end,
-            allDay: snapshot.allDay,
-            location: snapshot.location ?? undefined,
-            description: snapshot.description ?? undefined,
-          });
-          return NextResponse.json({
-            ok: true,
-            recreated: true,
-            eventId: restored.uid,
-          });
+          await deleteOutlookEvent(client, calendarId, eventId);
+        } catch (err) {
+          if (isMicrosoftAuthFailure(err)) {
+            const { body, status } = microsoftFailureResponse(err, "Couldn't undo that.");
+            return NextResponse.json(body, { status });
+          }
+          throw err;
         }
+        break;
+      }
 
-        let snapshot: EventSnapshot;
+      // An Apple event Nexus created is addressed by the CalDAV object
+      // URL it got back at creation, not by an id and a calendar.
+      if (action.target.source === "apple") {
+        const objectUrl = action.target.objectUrl;
+        if (!objectUrl) {
+          return NextResponse.json(
+            { error: "That action didn't record an event to remove." },
+            { status: 422 }
+          );
+        }
+        const credentials = await getAppleCredentials(userId);
+        if (!credentials) {
+          return NextResponse.json(
+            { error: "Apple Calendar not connected", code: "not_connected" },
+            { status: 400 }
+          );
+        }
+        await deleteAppleEvent(credentials, objectUrl);
+        break;
+      }
+
+      const { eventId, calendarId } = action.target;
+      if (!eventId || !calendarId) {
+        return NextResponse.json(
+          { error: "That action didn't record an event to remove." },
+          { status: 422 }
+        );
+      }
+      const client = await getAuthorizedClientForUser(userId);
+      if (!client) {
+        return NextResponse.json(
+          { error: "Calendar not connected", code: "not_connected" },
+          { status: 400 }
+        );
+      }
+      // Undoing an event Nexus created: nobody else has acted on it
+      // yet, so this is the one calendar operation that's a clean
+      // reversal. Guests do get the cancellation, since they got the
+      // invite.
+      await deleteEvent(client, calendarId, eventId, true);
+      break;
+    }
+    case "restore_event": {
+      const raw = action.target.snapshot;
+      if (!raw) {
+        return NextResponse.json(
+          { error: "That action didn't record enough to restore." },
+          { status: 422 }
+        );
+      }
+
+      // An Outlook deletion snapshots Graph's own fields (times in the
+      // event's zone, the recurrence pattern verbatim) and replays them.
+      if (action.target.source === "microsoft") {
+        let snapshot: OutlookEventSnapshot;
         try {
-          snapshot = JSON.parse(raw) as EventSnapshot;
+          snapshot = JSON.parse(raw) as OutlookEventSnapshot;
         } catch {
           return NextResponse.json(
             { error: "That action's saved copy of the event is unreadable." },
             { status: 422 }
           );
         }
-        const client = await getAuthorizedClientForUser(userId);
-        if (!client) {
+
+        // Graph sends invitations whenever an event with guests is
+        // created, with no way to stop it. So this asks first, the same
+        // way the delete did — the user sees "this will email your N
+        // guests" before it happens, not after.
+        const replay = restorableSnapshot(snapshot);
+        if (replay.attendees.length > 0 && !options.acknowledgeNotify) {
+          const n = replay.attendees.length;
           return NextResponse.json(
-            { error: "Calendar not connected", code: "not_connected" },
+            {
+              error: `Putting this back will email ${n} guest${
+                n === 1 ? "" : "s"
+              } a new invitation — Outlook always does when a meeting is created. Restore anyway?`,
+              code: "guests_will_be_notified",
+              guestCount: n,
+            },
+            { status: 409 }
+          );
+        }
+
+        try {
+          const client = await getMicrosoftClientForUser(userId);
+          if (!client) {
+            return NextResponse.json(
+              { error: "Microsoft not connected", code: "not_connected" },
+              { status: 400 }
+            );
+          }
+          const restored = await restoreOutlookEvent(client, snapshot);
+
+          // Say exactly what didn't come back, rather than a generic
+          // "restored".
+          const notes: string[] = ["It's a new event, so its link and id changed."];
+          if (snapshot.isOnlineMeeting && snapshot.isOrganizer) {
+            notes.push("It has a new Teams link.");
+          }
+          if (snapshot.bodyDropped) notes.push("The original notes weren't kept.");
+          if (snapshot.recurrence) {
+            notes.push("Single occurrences that had been moved are back at their usual time.");
+          }
+          if (!snapshot.isOrganizer && snapshot.attendees.length > 0) {
+            notes.push("You were a guest, so it's back as a private copy without the guest list.");
+          } else if (replay.attendees.length > 0) {
+            notes.push("Guests were sent a new invitation.");
+          }
+
+          return NextResponse.json({
+            ok: true,
+            recreated: true,
+            eventId: restored.id,
+            note: notes.join(" "),
+          });
+        } catch (err) {
+          if (isMicrosoftAuthFailure(err)) {
+            const { body, status } = microsoftFailureResponse(err, "Couldn't restore that.");
+            return NextResponse.json(body, { status });
+          }
+          throw err;
+        }
+      }
+
+      // An Apple deletion snapshots the .ics fields rather than a
+      // Google-shaped EventSnapshot (no attendees, no recurrence — see
+      // snapshotAppleEvent), so it gets its own restore path back
+      // through createAppleEvent rather than restoreEvent.
+      if (action.target.source === "apple") {
+        let snapshot: AppleEventSnapshot;
+        try {
+          snapshot = JSON.parse(raw) as AppleEventSnapshot;
+        } catch {
+          return NextResponse.json(
+            { error: "That action's saved copy of the event is unreadable." },
+            { status: 422 }
+          );
+        }
+        const credentials = await getAppleCredentials(userId);
+        if (!credentials) {
+          return NextResponse.json(
+            { error: "Apple Calendar not connected", code: "not_connected" },
             { status: 400 }
           );
         }
-        const restored = await restoreEvent(client, snapshot);
-        // Flagged so the UI can be straight about it: the meeting is
-        // back, but it's a new event, and anything keyed to the old id
-        // (a prep checklist, a guest's own copy) didn't come with it.
+        const restored = await createAppleEvent(credentials, {
+          calendarUrl: snapshot.calendarUrl,
+          summary: snapshot.summary,
+          start: snapshot.start,
+          end: snapshot.end,
+          allDay: snapshot.allDay,
+          location: snapshot.location ?? undefined,
+          description: snapshot.description ?? undefined,
+        });
         return NextResponse.json({
           ok: true,
           recreated: true,
-          eventId: restored.id,
+          eventId: restored.uid,
         });
       }
-      case "none":
+
+      let snapshot: EventSnapshot;
+      try {
+        snapshot = JSON.parse(raw) as EventSnapshot;
+      } catch {
         return NextResponse.json(
-          { error: "That action can't be undone." },
+          { error: "That action's saved copy of the event is unreadable." },
           { status: 422 }
         );
-      default:
+      }
+      const client = await getAuthorizedClientForUser(userId);
+      if (!client) {
         return NextResponse.json(
-          { error: "Nexus doesn't know how to undo that yet." },
-          { status: 422 }
+          { error: "Calendar not connected", code: "not_connected" },
+          { status: 400 }
         );
+      }
+      const restored = await restoreEvent(client, snapshot);
+      // Flagged so the UI can be straight about it: the meeting is
+      // back, but it's a new event, and anything keyed to the old id
+      // (a prep checklist, a guest's own copy) didn't come with it.
+      return NextResponse.json({
+        ok: true,
+        recreated: true,
+        eventId: restored.id,
+      });
     }
+    case "none":
+      return NextResponse.json(
+        { error: "That action can't be undone." },
+        { status: 422 }
+      );
+    default:
+      return NextResponse.json(
+        { error: "Nexus doesn't know how to undo that yet." },
+        { status: 422 }
+      );
   }
 
   return NextResponse.json({ ok: true });

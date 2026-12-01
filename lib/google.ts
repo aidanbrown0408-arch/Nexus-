@@ -84,18 +84,6 @@ export function hasScope(
   return storedScope.split(/\s+/).includes(scope);
 }
 
-// The scopes that let Nexus change something rather than just read it.
-// Checked as a group after consent, because Google's consent screen has
-// a checkbox per scope and a user can grant the read half and skip the
-// write half without anything downstream noticing — which is exactly
-// how a "connected" account ends up 403ing every delete.
-export const GOOGLE_WRITE_SCOPES = [
-  GMAIL_COMPOSE_SCOPE,
-  GMAIL_SETTINGS_SCOPE,
-  GMAIL_MODIFY_SCOPE,
-  CALENDAR_EVENTS_SCOPE,
-];
-
 // Which of everything we asked for didn't come back granted.
 export function missingScopes(
   storedScope: string | null | undefined,

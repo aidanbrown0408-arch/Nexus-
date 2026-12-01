@@ -125,9 +125,18 @@ export async function gatherMail(
     inbox?: boolean;
     only?: (m: MailProvider) => boolean;
     open?: MailboxOpener;
+    // Mailboxes the caller already opened with openMailboxes, so they
+    // aren't opened a second time.
+    opened?: Omit<GatheredMail, "messages">;
   } = {}
 ): Promise<GatheredMail> {
-  const opened = await openMailboxes(userId, options.open);
+  const opened = options.opened
+    ? {
+        mailboxes: options.opened.mailboxes,
+        status: { ...options.opened.status },
+        errors: { ...options.opened.errors },
+      }
+    : await openMailboxes(userId, options.open);
   const candidates = opened.mailboxes.filter(options.only ?? (() => true));
 
   const reads = await Promise.allSettled(

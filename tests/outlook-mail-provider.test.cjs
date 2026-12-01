@@ -6,8 +6,12 @@ const { retryDelayMs, graphRequest, GraphError } = require("../.test-build/lib/g
 // A tiny fake Outlook mailbox behind a fake Graph. Every request it
 // receives — including each one inside a $batch — is recorded, so the
 // tests can assert what was (and wasn't) ever called.
-function fakeGraph() {
+function fakeGraph(options = {}) {
   const folders = { inbox: "F-inbox", archive: "F-archive", deleteditems: "F-deleted", drafts: "F-drafts" };
+  // Some mailboxes have no well-known Archive folder; Nexus then makes an
+  // ordinary top-level folder called "Archive".
+  if (options.noArchive) delete folders.archive;
+  const userFolders = [];
   const wk = (v) => folders[v] ?? v;
   const person = (name, address) => ({ emailAddress: { name, address } });
   const messages = new Map(
@@ -26,6 +30,19 @@ function fakeGraph() {
     let match;
     if (method === "GET" && (match = path.match(/^\/me\/mailFolders\/(\w+)$/))) {
       return folders[match[1]] ? [200, { id: folders[match[1]] }] : [404, { error: { code: "ErrorFolderNotFound" } }];
+    }
+    if (path === "/me/mailFolders") {
+      if (method === "POST") {
+        // Outlook refuses a second top-level folder with the same name.
+        if (userFolders.some((f) => f.displayName === body.displayName)) {
+          return [409, { error: { code: "ErrorFolderExists" } }];
+        }
+        const folder = { id: `F-user-${userFolders.length + 1}`, displayName: body.displayName };
+        userFolders.push(folder);
+        return [201, folder];
+      }
+      const wanted = /displayName eq '(.*)'/.exec(query.$filter ?? "")?.[1];
+      return [200, { value: userFolders.filter((f) => wanted === undefined || f.displayName === wanted) }];
     }
     if (method === "GET" && path === "/me/mailFolders/inbox/messages") {
       return [200, { value: [...messages.values()].filter((m) => m.parentFolderId === "F-inbox") }];
@@ -96,11 +113,11 @@ function fakeGraph() {
     return new Response(b === null ? null : JSON.stringify(b), { status });
   };
 
-  return { fetch, messages, rules, calls };
+  return { fetch, messages, rules, calls, userFolders };
 }
 
-async function withGraph(fn) {
-  const graph = fakeGraph();
+async function withGraph(fn, options) {
+  const graph = fakeGraph(options);
   const original = globalThis.fetch;
   globalThis.fetch = graph.fetch;
   try {
@@ -146,6 +163,33 @@ test("archive records each message's folder and undo puts it back there", async 
     assert.equal(graph.messages.get("m1").parentFolderId, "F-inbox");
     assert.equal(graph.messages.get("m2").parentFolderId, "F-projects");
   });
+});
+
+test("without a well-known Archive folder, one 'Archive' folder is made once and reused", async () => {
+  await withGraph(
+    async (box, graph) => {
+      await box.archive(["ol:m1"]);
+      // A second archive must find the folder made by the first, not try
+      // to create it again (Outlook would refuse the duplicate name).
+      await box.archive(["ol:m3"]);
+      assert.equal(graph.userFolders.length, 1);
+      assert.equal(graph.messages.get("m1").parentFolderId, "F-user-1");
+      assert.equal(graph.messages.get("m3").parentFolderId, "F-user-1");
+    },
+    { noArchive: true }
+  );
+});
+
+test("an existing 'Archive' folder is used rather than made again", async () => {
+  await withGraph(
+    async (box, graph) => {
+      graph.userFolders.push({ id: "F-mine", displayName: "Archive" });
+      await box.archive(["ol:m1"]);
+      assert.equal(graph.userFolders.length, 1);
+      assert.equal(graph.messages.get("m1").parentFolderId, "F-mine");
+    },
+    { noArchive: true }
+  );
 });
 
 test("a message that can't be found isn't recorded, so undo never 'restores' it", async () => {

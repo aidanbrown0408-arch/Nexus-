@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { getMailboxForId } from "@/lib/mail/registry";
+import { MAILBOX_LABEL, providerOfId } from "@/lib/mail/types";
 import { logAction } from "@/lib/actions";
 import { errorMessage } from "@/lib/supabase";
 
@@ -24,7 +25,7 @@ export async function DELETE(_request: NextRequest, context: Context) {
     const mailbox = await getMailboxForId(userId, params.id);
     if (!mailbox) {
       return NextResponse.json(
-        { error: `${mailbox === null && params.id.startsWith("ol:") ? "Outlook" : "Gmail"} not connected`, code: "not_connected" },
+        { error: `${MAILBOX_LABEL[providerOfId(params.id)]} not connected`, code: "not_connected" },
         { status: 400 }
       );
     }

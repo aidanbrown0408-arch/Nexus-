@@ -453,7 +453,7 @@ export async function setMicrosoftMailEnabled(userId: string, enabled: boolean):
     .update({ mail_enabled: enabled, updated_at: new Date().toISOString() })
     .eq("user_id", userId);
   if (isMissingColumn(error)) {
-    throw new Error("Outlook mail needs migrations/006-microsoft-mail.sql to be run first.");
+    throw new Error("Outlook mail needs supabase/migrations/006-microsoft-mail.sql to be run first.");
   }
   if (error) throw error;
   forgetMicrosoftClient(userId);

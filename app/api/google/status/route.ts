@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { errorMessage, getSupabaseAdmin } from "@/lib/supabase";
 import {
   GOOGLE_SCOPES,
   GoogleAuthError,
@@ -57,7 +57,7 @@ export async function GET(request: Request) {
       missing: data ? missingScopes(data.scope) : GOOGLE_SCOPES,
     });
   } catch (err) {
-    console.error("Gmail status check failed", err);
+    console.error("Gmail status check failed", errorMessage(err));
     return NextResponse.json(
       { error: "Failed to check Gmail status" },
       { status: 500 }

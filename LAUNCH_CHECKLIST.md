@@ -1,5 +1,8 @@
 # Launch checklist
 
+> **Update, 29 November 2026:** Outlook Calendar is live. The plan for
+> finishing Microsoft and building the iPhone app is in `NEXT_PLAN.md`.
+
 What stands between this codebase and real users. The code side is done
 (see "Done in code" at the bottom); everything above it is accounts,
 settings and paperwork only you can do.
@@ -25,8 +28,11 @@ settings and paperwork only you can do.
       `NEXUS_APP_URL` and `CRON_SECRET` so the hourly GitHub Action runs.
 - [ ] **Clerk production instance** with your domain; swap in `pk_live_` /
       `sk_live_` keys. Configure Google as a sign-in provider there with
-      your own OAuth credentials.
-- [ ] **Supabase:** run `migrations/003-launch-hardening.sql` (fixes two
+      your own OAuth credentials, and turn on **Sign in with Apple**
+      (required for the iPhone app; see `NEXT_PLAN.md`).
+- [ ] **Microsoft publisher verification**, so work and school accounts
+      can connect Outlook. See `MICROSOFT_VERIFICATION.md`.
+- [ ] **Supabase:** run `supabase/migrations/003-launch-hardening.sql` (fixes two
       tables missing row-level security). Move to a paid plan so the
       project doesn't pause, and turn on backups.
 - [ ] **Fill in `lib/site.ts`** — legal entity name, contact and privacy

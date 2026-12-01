@@ -6,7 +6,7 @@
 // and its own undo. Nothing here creates a rule in a mailbox that wasn't
 // asked for.
 
-import { firstFailure, openMailboxes } from "./sources";
+import { firstFailure, openMailboxes, type MailboxOpener } from "./sources";
 import { mailFailure } from "./registry";
 import type { MailProvider, MailProviderId } from "./types";
 
@@ -22,9 +22,11 @@ export function readRequestedMailboxes(raw: unknown): MailProviderId[] | null {
 
 export async function filterTargets(
   userId: string,
-  requested: MailProviderId[] | null
+  requested: MailProviderId[] | null,
+  // Injectable for tests; defaults to the real registry.
+  open?: MailboxOpener
 ): Promise<FilterTargets> {
-  const opened = await openMailboxes(userId);
+  const opened = await openMailboxes(userId, open);
   if (!opened.mailboxes.length) {
     const failed = firstFailure(opened);
     if (failed) {
@@ -44,6 +46,10 @@ export async function filterTargets(
     };
   }
   const allowed = chosen.filter((m) => m.capabilities().filters);
+  // No mailbox named: the ones that allow filters, as long as one does.
+  // A mailbox the user explicitly picked that can't take a rule is
+  // reported, never silently dropped.
+  if (!requested && allowed.length) return { ok: true, mailboxes: allowed };
   if (allowed.length < chosen.length || !allowed.length) {
     const missing = chosen.find((m) => !m.capabilities().filters) ?? chosen[0];
     return {

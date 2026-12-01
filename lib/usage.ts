@@ -94,7 +94,7 @@ export async function recordUsage(
     if (!warned) {
       warned = true;
       console.error(
-        "[usage] could not record AI usage — has migrations/004-ai-usage.sql been applied?",
+        "[usage] could not record AI usage — has supabase/migrations/004-ai-usage.sql been applied?",
         errorMessage(err)
       );
     }

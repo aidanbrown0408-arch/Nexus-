@@ -6,7 +6,7 @@ import { getSupabaseAdmin, errorMessage } from "./supabase";
 // person uses in a normal day; they exist so a stuck client loop, a
 // script, or one abusive account can't run up the bill for everyone.
 //
-// Counted in Postgres (migrations/003-launch-hardening.sql) rather than
+// Counted in Postgres (supabase/migrations/003-launch-hardening.sql) rather than
 // in memory, because serverless instances don't share memory and a
 // per-instance counter is no limit at all.
 export const RATE_LIMITS = {
@@ -48,7 +48,7 @@ export async function allowRequest(
       warnedMissing = true;
       console.error(
         "[rate-limit] counter unavailable — requests are not being limited. " +
-          "Has migrations/003-launch-hardening.sql been applied?",
+          "Has supabase/migrations/003-launch-hardening.sql been applied?",
         errorMessage(err)
       );
     }

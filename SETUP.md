@@ -286,7 +286,7 @@ means nothing if forgetting leaves the row behind.
 
 ### 1a-decies. Launch hardening (migration 003)
 
-Run `migrations/003-launch-hardening.sql` in the SQL editor. It is
+Run `supabase/migrations/003-launch-hardening.sql` in the SQL editor. It is
 idempotent. It:
 
 - turns on row-level security for `brief_cache` and `brief_deliveries`,
@@ -299,7 +299,7 @@ idempotent. It:
 
 ### 1a-undecies. Microsoft tokens (migration 005)
 
-Run `migrations/005-microsoft-tokens.sql` in the SQL editor. It is
+Run `supabase/migrations/005-microsoft-tokens.sql` in the SQL editor. It is
 idempotent. It creates `microsoft_tokens` — one row per user who has
 connected a Microsoft account — with row-level security on and no
 policies, exactly like `google_tokens`: only the server, using the
@@ -313,7 +313,7 @@ working.
 
 ### 1a-duodecies. Outlook mail switch (migration 006)
 
-Run `migrations/006-microsoft-mail.sql`. It adds one column,
+Run `supabase/migrations/006-microsoft-mail.sql`. It adds one column,
 `microsoft_tokens.mail_enabled` (default off). Until it's applied,
 Outlook mail reads as off and **Turn on** reports that setup is needed;
 Gmail, Outlook Calendar and iCloud are unaffected.

@@ -77,28 +77,29 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const thread = await mailbox.fetchThread(messageId);
-
+    // The thread, the user's own address and their profile don't depend
+    // on each other, so they load side by side rather than one after
+    // another.
+    //
     // Knowing which messages are the user's own changes both who the
     // reply is addressed to and how the model reads the thread. Not fatal
     // if it fails — a draft addressed to the last sender is still right
     // most of the time.
-    let selfEmail: string | null = null;
-    try {
-      selfEmail = await mailbox.ownAddress();
-    } catch (err) {
-      console.error("Draft: own address unavailable", errorMessage(err));
-    }
-
-    // How they said they want replies to sound. A missing or unreadable
-    // profile degrades the voice, not the feature — the draft is still
-    // worth having, so this never fails the request.
-    let profile: UserProfileRow | null = null;
-    try {
-      profile = await getProfile(userId);
-    } catch (err) {
-      console.error("Draft: profile unavailable", errorMessage(err));
-    }
+    //
+    // The profile is how they said they want replies to sound. A missing
+    // or unreadable one degrades the voice, not the feature — the draft
+    // is still worth having, so this never fails the request.
+    const [thread, selfEmail, profile] = await Promise.all([
+      mailbox.fetchThread(messageId),
+      mailbox.ownAddress().catch((err): string | null => {
+        console.error("Draft: own address unavailable", errorMessage(err));
+        return null;
+      }),
+      getProfile(userId).catch((err): UserProfileRow | null => {
+        console.error("Draft: profile unavailable", errorMessage(err));
+        return null;
+      }),
+    ]);
 
     const { body, note } = await draftReply(
       userId,

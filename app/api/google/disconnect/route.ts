@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { errorMessage, getSupabaseAdmin } from "@/lib/supabase";
 import { forgetGoogleClient, revokeGoogleAccess } from "@/lib/google";
 import { invalidateUserData } from "@/lib/ttl-cache";
 
@@ -28,7 +28,7 @@ export async function POST() {
     invalidateUserData(userId);
     return NextResponse.json({ ok: true });
   } catch (err) {
-    console.error("Gmail disconnect failed", err);
+    console.error("Gmail disconnect failed", errorMessage(err));
     return NextResponse.json(
       { error: "Failed to disconnect Gmail" },
       { status: 500 }

@@ -3,6 +3,7 @@ import { auth } from "@clerk/nextjs/server";
 import { mailFailure } from "@/lib/mail/registry";
 import { firstFailure, gatherMail, unavailableMailboxes } from "@/lib/mail/sources";
 import { MAILBOX_LABEL } from "@/lib/mail/types";
+import { errorMessage } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,7 +26,7 @@ export async function GET() {
       // `reauth_required`, so the card offers the one thing that fixes it.
       const failed = firstFailure(mail);
       if (failed) {
-        console.error(`${MAILBOX_LABEL[failed.provider]} messages fetch failed`, failed.error);
+        console.error(`${MAILBOX_LABEL[failed.provider]} messages fetch failed`, errorMessage(failed.error));
         const { body, status } = await mailFailure(
           failed.provider,
           failed.error,
@@ -49,7 +50,7 @@ export async function GET() {
       unavailable: unavailableMailboxes(mail.status).map((p) => MAILBOX_LABEL[p]),
     });
   } catch (err: unknown) {
-    console.error("Mail messages fetch failed", err);
+    console.error("Mail messages fetch failed", errorMessage(err));
     const { body, status } = await mailFailure("google", err, "Failed to fetch messages from Gmail");
     return NextResponse.json(body, { status });
   }

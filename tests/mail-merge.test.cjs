@@ -128,3 +128,52 @@ test("triage reads the inbox (with bulk) from every mailbox it may tidy", async 
   assert.deepEqual(gathered.messages.map((m) => m.id), ["ol:o1", "ol:o2"]);
   assert.ok(gathered.messages.every((m) => m.bulk === false));
 });
+
+test("mailboxes already opened aren't opened again, and their statuses carry through", async () => {
+  let opens = 0;
+  const opened = {
+    mailboxes: [fakeMailbox("google", gmail)],
+    status: { google: "ok", microsoft: "auth_expired" },
+    errors: { microsoft: new MicrosoftAuthError("invalid_grant") },
+  };
+  const gathered = await gatherMail("u1", 10, {
+    opened,
+    open: async () => {
+      opens++;
+      return null;
+    },
+  });
+  assert.equal(opens, 0);
+  assert.deepEqual(gathered.messages.map((m) => m.id), gmail.map((m) => m.id));
+  assert.deepEqual(gathered.status, { google: "ok", microsoft: "auth_expired" });
+  // The caller's own record is left as it was.
+  assert.deepEqual(opened.status, { google: "ok", microsoft: "auth_expired" });
+});
+
+const { filterTargets } = require("../.test-build/lib/mail/filter-targets.js");
+
+function mailboxWithFilters(provider, filters) {
+  return { ...fakeMailbox(provider, []), capabilities: () => ({ read: true, draft: true, modify: true, filters }) };
+}
+
+test("filters: with no mailbox named, only the ones allowed to hold rules are used", async () => {
+  const open = async (_u, p) => (p === "google" ? mailboxWithFilters("google", true) : mailboxWithFilters("microsoft", false));
+  const targets = await filterTargets("u1", null, open);
+  assert.equal(targets.ok, true);
+  assert.deepEqual(targets.mailboxes.map((m) => m.provider), ["google"]);
+});
+
+test("filters: a mailbox the user picked that can't hold rules is reported, not skipped", async () => {
+  const open = async (_u, p) => (p === "google" ? mailboxWithFilters("google", true) : mailboxWithFilters("microsoft", false));
+  const targets = await filterTargets("u1", ["google", "microsoft"], open);
+  assert.equal(targets.ok, false);
+  assert.equal(targets.status, 403);
+  assert.equal(targets.body.mailbox, "microsoft");
+});
+
+test("filters: no mailbox allowed at all is a permission error", async () => {
+  const open = async (_u, p) => (p === "google" ? mailboxWithFilters("google", false) : null);
+  const targets = await filterTargets("u1", null, open);
+  assert.equal(targets.ok, false);
+  assert.equal(targets.body.code, "scope_missing");
+});

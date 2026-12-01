@@ -33,6 +33,13 @@ export async function GET() {
   }
   if (!(await allowRequest(userId, "triage"))) return rateLimitedResponse();
 
+  // Only needed for the model call, but nothing stops it loading while
+  // the mail does. A missing profile degrades triage, it doesn't stop it.
+  const profileWork = getProfile(userId).catch((err): UserProfileRow | null => {
+    console.error("Triage: profile unavailable", errorMessage(err));
+    return null;
+  });
+
   try {
     // Every mailbox, but only the ones Nexus may tidy: proposing archives
     // the user can't approve is a list they can't act on.
@@ -66,6 +73,7 @@ export async function GET() {
     const mail = await gatherMail(userId, SCAN_LIMIT, {
       inbox: true,
       only: (m) => m.capabilities().modify,
+      opened,
     });
     const messages = mail.messages;
     if (!messages.length) {
@@ -80,12 +88,7 @@ export async function GET() {
     // before the model call rather than alongside it because triage
     // without the profile is the version that proposes archiving a
     // co-founder — better to spend a round trip than to get that wrong.
-    let profile: UserProfileRow | null = null;
-    try {
-      profile = await getProfile(userId);
-    } catch (err) {
-      console.error("Triage: profile unavailable", errorMessage(err));
-    }
+    const profile = await profileWork;
 
     // Labels ride along so the "also label these" dropdown is populated
     // by the time the user has read the list, rather than after.

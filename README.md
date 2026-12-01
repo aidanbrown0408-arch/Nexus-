@@ -22,7 +22,7 @@ undo, and it never sends email on its own.
 1. `cp .env.local.example .env.local` and fill it in — every variable is
    documented in that file.
 2. Create the database tables: follow `SETUP.md` §1, then run the files in
-   `migrations/` in order in the Supabase SQL editor.
+   `supabase/migrations/` in order in the Supabase SQL editor.
 3. `npm install`
 4. `npm run dev` → http://localhost:3000
 
@@ -48,7 +48,7 @@ scheduler, and the reasoning behind each feature.
 - `lib/` — all business logic, kept out of routes so it can be tested.
 - `proxy.ts` — Clerk session handling; protects `/dashboard` and
   `/onboarding`. (Next 16 renamed `middleware.ts` to `proxy.ts`.)
-- `migrations/` — SQL to apply in order. Each file is idempotent.
+- `supabase/migrations/` — SQL to apply in order. Each file is idempotent.
 - `tests/` — unit tests for `lib/`.
 
 ## Deploying

@@ -160,20 +160,30 @@ export function outlookMailbox(
   }
 
   // Outlook accounts usually have an Archive folder (well-known name
-  // "archive"); some don't. Create one, named the way Outlook names it,
-  // rather than refusing to archive.
-  async function archiveFolderId(): Promise<string> {
-    try {
-      return await folderId("archive");
-    } catch (err) {
-      if (!isNotFound(err)) throw err;
-      const created = await graphRequest<{ id: string }>(auth, "POST", "/me/mailFolders", {
-        body: { displayName: "Archive" },
-        headers: IDS,
-      });
-      if (!created?.id) throw err;
-      return created.id;
-    }
+  // "archive"); some don't. Then use a top-level folder called "Archive",
+  // creating it the first time, rather than refusing to archive. The
+  // lookup comes first and the answer is cached: a folder Nexus created
+  // isn't the well-known one, so without it every archive after the first
+  // would try to create "Archive" again and fail on the name clash.
+  function archiveFolderId(): Promise<string> {
+    return cached(key("folder:archive-resolved"), FOLDER_CACHE_MS, async () => {
+      try {
+        return await folderId("archive");
+      } catch (err) {
+        if (!isNotFound(err)) throw err;
+        const existing = await graphRequest<{ value?: { id: string }[] }>(auth, "GET", "/me/mailFolders", {
+          query: { $filter: `displayName eq ${odataString("Archive")}`, $select: "id", $top: 1 },
+          headers: IDS,
+        });
+        if (existing?.value?.[0]?.id) return existing.value[0].id;
+        const created = await graphRequest<{ id: string }>(auth, "POST", "/me/mailFolders", {
+          body: { displayName: "Archive" },
+          headers: IDS,
+        });
+        if (!created?.id) throw err;
+        return created.id;
+      }
+    });
   }
 
   async function list(limit: number, withBulk: boolean) {

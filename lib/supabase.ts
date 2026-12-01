@@ -49,7 +49,7 @@ export type MicrosoftTokenRow = {
   account_email: string | null;
   ms_user_id: string | null;
   tenant_id: string | null;
-  // Outlook mail turned on (migrations/006-microsoft-mail.sql). Absent
+  // Outlook mail turned on (supabase/migrations/006-microsoft-mail.sql). Absent
   // until that migration runs, which reads as off.
   mail_enabled?: boolean;
   updated_at?: string;

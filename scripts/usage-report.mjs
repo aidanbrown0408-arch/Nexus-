@@ -4,7 +4,7 @@
 //   npm run usage -- 2026-11   a given month
 //
 // Reads NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY from
-// .env.local. Needs migrations/004-ai-usage.sql applied. Read-only.
+// .env.local. Needs supabase/migrations/004-ai-usage.sql applied. Read-only.
 //
 // This is step 1 of the billing plan: the numbers here replace the
 // estimates in billing-plan.md and decide whether the free plan's
@@ -41,7 +41,7 @@ const label = start.toLocaleString("en-US", { month: "long", year: "numeric", ti
 
 function fail(error) {
   if (error?.code === "42P01" || error?.code === "PGRST205") {
-    console.error("The usage table isn't there yet. Run migrations/004-ai-usage.sql in the Supabase SQL editor first.");
+    console.error("The usage table isn't there yet. Run supabase/migrations/004-ai-usage.sql in the Supabase SQL editor first.");
   } else {
     console.error("Supabase error:", error?.message ?? error);
   }

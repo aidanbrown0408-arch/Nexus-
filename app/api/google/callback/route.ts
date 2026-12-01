@@ -9,7 +9,7 @@ import {
   OAUTH_STATE_COOKIE,
 } from "@/lib/google";
 import { openSecret, sealSecret, secretsMatch } from "@/lib/crypto";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { errorMessage, getSupabaseAdmin } from "@/lib/supabase";
 import { invalidateUserData } from "@/lib/ttl-cache";
 
 export const runtime = "nodejs";
@@ -135,7 +135,7 @@ export async function GET(req: NextRequest) {
 
     return leave(req, { google: "connected" });
   } catch (err) {
-    console.error("Gmail OAuth callback failed", err);
+    console.error("Gmail OAuth callback failed", errorMessage(err));
     return leave(req, { google: "error" });
   }
 }

@@ -40,14 +40,6 @@ export type AvailabilityRequest = {
   guestEmails?: string[];
 };
 
-export type AvailabilityResult = {
-  slots: Slot[];
-  // Guests whose availability Google wouldn't tell us. Surfaced rather
-  // than swallowed: a proposal that silently assumed someone was free is
-  // worse than one that says it couldn't check.
-  unknownGuests: string[];
-};
-
 const MAX_SLOTS = 6;
 // Don't propose something starting in eight minutes.
 const LEAD_TIME_MINUTES = 30;

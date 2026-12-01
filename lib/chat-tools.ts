@@ -93,6 +93,31 @@ function accountName(mailbox: MailProvider): string {
   return mailbox.provider === "google" ? "Google" : "Microsoft";
 }
 
+// The ids split by mailbox, each with the mailbox to write to — or, if
+// any mailbox is gone or lacks permission, the reason to give instead.
+// Checked for every group before the first write, so a problem with the
+// second mailbox can't leave the first one changed behind a message that
+// says nothing happened.
+function writableGroups(
+  ids: string[],
+  mailboxes: MailProvider[],
+  verb: "archive" | "label"
+): { mailbox: MailProvider; group: string[] }[] | string {
+  const out: { mailbox: MailProvider; group: string[] }[] = [];
+  for (const [, group] of groupByProvider(ids)) {
+    const mailbox = pickMailbox(mailboxes, group[0]);
+    if (!mailbox) return "That mailbox isn't connected any more.";
+    if (!mailbox.capabilities().modify) {
+      return (
+        `Nexus doesn't have permission to ${verb} yet — the user ` +
+        `needs to reconnect ${accountName(mailbox)}.`
+      );
+    }
+    out.push({ mailbox, group });
+  }
+  return out;
+}
+
 // Only when two mailboxes are in play does the user need telling which
 // one something happened in.
 function inMailbox(mailbox: MailProvider, mailboxes: MailProvider[]): string {
@@ -440,13 +465,13 @@ export async function runChatTool(
         };
       }
 
-      const thread = await mailbox.fetchThread(messageId);
-      let selfEmail: string | null = null;
-      try {
-        selfEmail = await mailbox.ownAddress();
-      } catch {
-        // A draft addressed to the last sender is right most of the time.
-      }
+      // Fetched side by side: neither needs the other. A failed own-address
+      // lookup isn't fatal — a draft addressed to the last sender is right
+      // most of the time.
+      const [thread, selfEmail] = await Promise.all([
+        mailbox.fetchThread(messageId),
+        mailbox.ownAddress().catch(() => null),
+      ]);
 
       const instruction =
         typeof input.instruction === "string" ? input.instruction : undefined;
@@ -477,17 +502,10 @@ export async function runChatTool(
 
       // One write and one log row per mailbox, so each undo goes back to
       // the account those messages came from.
+      const targets = writableGroups(ids, mailboxes, "archive");
+      if (typeof targets === "string") return { result: targets };
       const actions: ActionRecord[] = [];
-      for (const [, group] of groupByProvider(ids)) {
-        const mailbox = pickMailbox(mailboxes, group[0]);
-        if (!mailbox) return { result: "That mailbox isn't connected any more." };
-        if (!mailbox.capabilities().modify) {
-          return {
-            result:
-              "Nexus doesn't have permission to archive yet — the user " +
-              `needs to reconnect ${accountName(mailbox)}.`,
-          };
-        }
+      for (const { mailbox, group } of targets) {
         const undo = await mailbox.archive(group);
         const action = await logAction(userId, {
           kind: "archive",
@@ -516,16 +534,9 @@ export async function runChatTool(
 
       const actions: ActionRecord[] = [];
       let applied = labelName;
-      for (const [, group] of groupByProvider(ids)) {
-        const mailbox = pickMailbox(mailboxes, group[0]);
-        if (!mailbox) return { result: "That mailbox isn't connected any more." };
-        if (!mailbox.capabilities().modify) {
-          return {
-            result:
-              "Nexus doesn't have permission to label yet — the user needs " +
-              `to reconnect ${accountName(mailbox)}.`,
-          };
-        }
+      const targets = writableGroups(ids, mailboxes, "label");
+      if (typeof targets === "string") return { result: targets };
+      for (const { mailbox, group } of targets) {
         const label = await mailbox.ensureTag(labelName);
         applied = label.name;
         const undo = await mailbox.tag(group, label);

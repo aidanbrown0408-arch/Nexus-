@@ -44,7 +44,7 @@ the plan as written:
 - `app/api/microsoft/{connect,callback,disconnect,status}/route.ts`: these mirror the
   Google routes (same `leave()` cookie clearing, same `?check=1` health probe, same
   `partial` banner when consent is incomplete).
-- `migrations/005-microsoft-tokens.sql`
+- `supabase/migrations/005-microsoft-tokens.sql`
 - `tests/outlook-mapping.test.cjs`, `tests/microsoft-scopes.test.cjs`,
   `tests/calendar-sources-isolation.test.cjs`, plus new cases in `merge-events.test.cjs`.
 

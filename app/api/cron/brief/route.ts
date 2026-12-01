@@ -86,9 +86,13 @@ async function deliver(candidate: DeliveryCandidate, window: DeliveryWindow) {
     // treating it as an outage means anyone who ticked financial news
     // never receives a brief again, silently and forever. Send it; the
     // brief says what's missing.
+    //
+    // With two mailboxes, one of them being unreadable is an outage too:
+    // the brief would quietly leave out half the user's mail.
     const outage =
       result.brief.calendarUnavailable ||
       result.brief.mailUnavailable ||
+      Boolean(result.brief.mailboxesUnavailable?.length) ||
       result.brief.newsUnavailable === "fetch_failed" ||
       result.brief.marketsUnavailable === "fetch_failed";
     if (outage) {
@@ -150,11 +154,14 @@ export async function GET(request: NextRequest) {
   //
   // So it is said out loud. If `notDue` is large on every run and
   // `due` is a small, unchanging set, the cron frequency is the bug.
-  const notDue = candidates.length - candidates
-    .filter((candidate) => deliveryWindow(candidate, now) !== null).length;
+  // Each candidate's window is worked out once and used for both counts.
+  const windows = candidates.map((candidate) => ({
+    candidate,
+    window: deliveryWindow(candidate, now),
+  }));
+  const notDue = windows.filter((entry) => entry.window === null).length;
 
-  const due = candidates
-    .map((candidate) => ({ candidate, window: deliveryWindow(candidate, now) }))
+  const due = windows
     .filter(
       (entry): entry is { candidate: DeliveryCandidate; window: DeliveryWindow } =>
         entry.window !== null

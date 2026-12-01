@@ -6,6 +6,7 @@ import {
   type FilterCriteria,
 } from "@/lib/filters";
 import { filterTargets, readRequestedMailboxes } from "@/lib/mail/filter-targets";
+import { openMailboxes } from "@/lib/mail/sources";
 import { MAILBOX_LABEL, type MailFilter, type MailProviderId } from "@/lib/mail/types";
 import { rejectDangerousCriteria } from "@/lib/filter-parse";
 import { actionTarget, logAction } from "@/lib/actions";
@@ -32,20 +33,46 @@ export async function GET() {
   }
 
   try {
-    const targets = await filterTargets(userId, null);
-    if (!targets.ok) {
-      return NextResponse.json(targets.body, { status: targets.status });
+    // Listing is a read, so it shows every mailbox it can rather than
+    // none: one mailbox missing the rules permission (or failing to
+    // answer) mustn't hide the other mailbox's filters. Only when no
+    // mailbox can be listed does this answer with an error, and then the
+    // same one creating a filter would give.
+    const opened = await openMailboxes(userId);
+    const listable = opened.mailboxes.filter((m) => m.capabilities().filters);
+    if (!listable.length) {
+      const targets = await filterTargets(userId, null);
+      if (!targets.ok) {
+        return NextResponse.json(targets.body, { status: targets.status });
+      }
+      return NextResponse.json({ filters: [], mailboxes: [] });
     }
 
     // Every mailbox's rules, each tagged with where it lives so removing
     // one goes to the right place.
-    const lists = await Promise.all(
-      targets.mailboxes.map(async (mailbox) =>
+    const lists = await Promise.allSettled(
+      listable.map(async (mailbox) =>
         (await mailbox.listFilters()).map((f) => ({ ...f, mailbox: mailbox.provider }))
       )
     );
-    const filters = lists.flat();
-    return NextResponse.json({ filters, mailboxes: targets.mailboxes.map((m) => m.provider) });
+    const answered = listable.filter((_, i) => lists[i].status === "fulfilled");
+    if (!answered.length) {
+      throw (lists[0] as PromiseRejectedResult).reason;
+    }
+    lists.forEach((result, i) => {
+      if (result.status === "rejected") {
+        console.error(`Filter list: ${listable[i].label} failed`, errorMessage(result.reason));
+      }
+    });
+    const filters = lists.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+    return NextResponse.json({
+      filters,
+      mailboxes: answered.map((m) => m.provider),
+      // Connected mailboxes whose rules couldn't be shown right now.
+      unavailable: opened.mailboxes
+        .filter((m) => !answered.includes(m))
+        .map((m) => MAILBOX_LABEL[m.provider]),
+    });
   } catch (err) {
     console.error("Filter list failed", errorMessage(err));
     return NextResponse.json(

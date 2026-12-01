@@ -225,24 +225,6 @@ export async function releaseUndo(
   }
 }
 
-// Rows are marked undone rather than deleted. "Nexus drafted this and
-// then you undid it" is part of the history the log is for — erasing it
-// would make the log less honest, not tidier.
-//
-// Superseded by claimUndo, which sets the same field up front so two
-// clicks can't both reverse. Kept because it is the honest primitive for
-// "mark this undone" and the next caller shouldn't reach for the lock by
-// mistake; delete it if none appears.
-export async function markUndone(userId: string, id: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
-  const { error } = await supabase
-    .from("action_log")
-    .update({ undone_at: new Date().toISOString() })
-    .eq("user_id", userId)
-    .eq("id", id);
-  if (error) throw error;
-}
-
 // --- what an action records about itself --------------------------------
 //
 // `target` is a Record<string, string>, so nothing stops a writer using
